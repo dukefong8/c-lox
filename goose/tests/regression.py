@@ -1,0 +1,90 @@
+#!/usr/bin/env python3
+import os
+import stat
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+LOX = ROOT / "goose" / "lox"
+
+
+def run(cmd, timeout=20):
+    return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+
+
+def compile_emitted(gen_c, out_bin):
+    cp = run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", str(gen_c), "-o", str(out_bin)], timeout=30)
+    if cp.returncode != 0:
+        raise AssertionError(f"cc failed for {gen_c}:\n{cp.stdout}\n{cp.stderr}")
+
+
+def check(tmp, name, src, expected):
+    path = tmp / f"{name}.lox"
+    path.write_text(src)
+    vm = run([str(LOX), str(path)])
+    assert (vm.returncode, vm.stdout, vm.stderr) == (0, expected, ""), f"VM {name}: {vm.returncode} {vm.stdout!r} {vm.stderr!r}"
+    emit = run([str(LOX), "--emit-c", str(path)])
+    assert emit.returncode == 0, f"emit {name}: {emit.stderr}"
+    cpath = tmp / f"{name}.c"
+    cbin = tmp / f"{name}.bin"
+    compile_emitted(cpath, cbin)
+    cg = run([str(cbin)])
+    assert (cg.returncode, cg.stdout, cg.stderr) == (0, expected, ""), f"C {name}: {cg.returncode} {cg.stdout!r} {cg.stderr!r}"
+
+
+def main():
+    with tempfile.TemporaryDirectory(prefix="lox_reg_") as d:
+        tmp = Path(d)
+
+        # 1. %g rounding boundaries, midpoint ties, and subnormal safety.
+        fmt_src = """print 9.999995;
+print 999999.5;
+print 9999995;
+print 0.00009999995;
+var x = 1; var i = 0;
+while (i < 323) { x = x / 10; i = i + 1; }
+print x;
+print 500000500000;
+print 500001500000;
+print 500002500000;
+var s = 0; var i = 0;
+while (i < 1000000) { s = s + i + 1; i = i + 1; }
+print s;
+"""
+        exp_fmt = "10\n1e+06\n1e+07\n0.0001\n9.88131e-324\n5e+11\n5.00002e+11\n5.00002e+11\n5e+11\n"
+        path = tmp / "fmt.lox"
+        path.write_text(fmt_src)
+        r = run([str(LOX), str(path)], timeout=10)
+        assert (r.returncode, r.stdout, r.stderr) == (0, exp_fmt, ""), (r.returncode, r.stdout, r.stderr)
+        check(tmp, "fmt_tie", "print 500000500000;\nprint 500001500000;\nprint 500002500000;\n", "5e+11\n5.00002e+11\n5.00002e+11\n")
+
+        # 2. Emit-C evaluation order.
+        check(tmp, "eval", "var a = 1;\nfun f() { a = 10; return 2; }\nprint a + f();\n", "3\n")
+        check(tmp, "callorder", "var k = 1;\nfun m(x, y) { return x + y; }\nfun mut() { k = 50; return 7; }\nprint m(k, mut());\n", "8\n")
+
+        # 3. Forward global references.
+        check(tmp, "fwd", "fun f() { return x; }\nvar x = 10;\nprint f();\n", "10\n")
+
+        # 4. Top-level redefinitions.
+        check(tmp, "redef", "fun f(){return 1;}\nprint f();\nfun f(){return 2;}\nprint f();\n", "1\n2\n")
+        check(tmp, "redef2", "var f = 2;\nfun f(){ return 1; }\nprint f();\n", "1\n")
+
+        # 5. Existing unreadable file diagnostic.
+        unreadable = tmp / "unreadable.lox"
+        unreadable.write_text("print 1;\n")
+        os.chmod(unreadable, 0)
+        try:
+            r = run([str(LOX), str(unreadable)])
+            if r.returncode != 0:
+                assert r.returncode == 74, r.returncode
+                assert f'Could not open file "{unreadable}".\n' == r.stderr, r.stderr
+        finally:
+            os.chmod(unreadable, stat.S_IRUSR | stat.S_IWUSR)
+
+    print("regression tests passed")
+
+
+if __name__ == "__main__":
+    main()

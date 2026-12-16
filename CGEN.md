@@ -40,6 +40,12 @@ fast with `unsupported '…'` plus line.
 
 ## Settled questions
 
+- Goose `--emit-c` emits a self-contained runtime (see `goose/cgen.goose`)
+  so generated C compiles with only a C compiler and libc, with no `loxrt.h`
+  or c-lox object files. The C implementation's `loxrt.h`/`loxrt.c` remains
+  the shared runtime for legacy `cgen.c`. This is an accepted standalone fork:
+  both runtimes keep matching Value/object/cell semantics and error behavior,
+  and regression tests compile Goose-emitted C with `-Wall -Wextra -Werror`.
 - C argument evaluation order is unspecified, so effectful operands are
   spilled to temps left-to-right in `lower-logical` (`RBinary`/`RCall`);
   pure operands stay inline. Proven by differential runs against `./main`.
