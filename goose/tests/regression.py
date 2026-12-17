@@ -8,16 +8,57 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 LOX = ROOT / "goose" / "lox"
+MODERN_C_INCLUDE = ROOT.parent / "ModernC" / "include"
+RUNTIME_SRCS = [
+    "loxrt.c",
+    "memory.c",
+    "object.c",
+    "table.c",
+    "value.c",
+    "chunk.c",
+    "debug.c",
+    "vm.c",
+    "compiler.c",
+    "scanner.c",
+]
+RUNTIME_OBJS = []
 
 
 def run(cmd, timeout=20):
     return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
 
 
+def prepare_runtime(tmp):
+    runtime_dir = tmp / "runtime"
+    runtime_dir.mkdir()
+    for src in RUNTIME_SRCS:
+        obj = runtime_dir / f"{Path(src).stem}.o"
+        cp = run(
+            ["cc", "-std=gnu11", "-w",
+             "-I", str(ROOT), "-I", str(MODERN_C_INCLUDE),
+             "-c", str(ROOT / src), "-o", str(obj)],
+            timeout=60,
+        )
+        if cp.returncode != 0:
+            raise AssertionError(f"runtime compile failed for {src}:\n{cp.stdout}\n{cp.stderr}")
+        RUNTIME_OBJS.append(obj)
+
+
 def compile_emitted(gen_c, out_bin):
-    cp = run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", str(gen_c), "-o", str(out_bin)], timeout=30)
+    obj = out_bin.with_suffix(".o")
+    cp = run(
+        ["cc", "-std=c11", "-Wall", "-Wextra", "-Werror",
+         "-I", str(ROOT), "-c", str(gen_c), "-o", str(obj)],
+        timeout=30,
+    )
     if cp.returncode != 0:
         raise AssertionError(f"cc failed for {gen_c}:\n{cp.stdout}\n{cp.stderr}")
+    cp = run(
+        ["cc", str(obj)] + [str(o) for o in RUNTIME_OBJS] + ["-o", str(out_bin)],
+        timeout=30,
+    )
+    if cp.returncode != 0:
+        raise AssertionError(f"linking runtime failed for {gen_c}:\n{cp.stdout}\n{cp.stderr}")
 
 
 def check(tmp, name, src, expected):
@@ -37,6 +78,7 @@ def check(tmp, name, src, expected):
 def main():
     with tempfile.TemporaryDirectory(prefix="lox_reg_") as d:
         tmp = Path(d)
+        prepare_runtime(tmp)
 
         # 1. %g rounding boundaries, midpoint ties, and subnormal safety.
         fmt_src = """print 9.999995;
