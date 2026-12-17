@@ -36,6 +36,7 @@ typedef struct {
   // Function nesting: parent funcId per fid (index fid-1), script is 0.
   IntList* funcParent;
   int clockUid;
+  bool clockDeclared;
   // Emit state: environments and the function being emitted (0 = script).
   CgenEnvList* envs;
   int emitFunc;
@@ -402,13 +403,16 @@ static void count_stmt_uids(UidCounts* c, Stmt* s) {
 // LOCAL scope is a compile error (mirror declareVariable); the script scope
 // allows redefinition (global semantics). Returns the uid, or -1 on error.
 static int scope_bind(CGen* g, CgenScope* scope, Token name) {
-  if (!scope->isScriptDirect) {
-    for (isize i = 0; i < scope->bindings->len; i++) {
-      CgenBinding* b = &scope->bindings->data[i];
-      if (b->length == name.length && memcmp(b->start, name.start, (size_t)name.length) == 0) {
+  // Script globals are one slot per name: redefinitions and predeclarations
+  // reuse the existing uid. Local duplicate declarations are an error.
+  for (isize i = 0; i < scope->bindings->len; i++) {
+    CgenBinding* b = &scope->bindings->data[i];
+    if (b->length == name.length && memcmp(b->start, name.start, (size_t)name.length) == 0) {
+      if (!scope->isScriptDirect) {
         cgen_error_at(g, &name, "Already a variable with this name in this scope.");
         return -1;
       }
+      return b->uid;
     }
   }
   int uid = new_uid(g, scope->funcId, name, scope->isScriptDirect);
@@ -865,13 +869,21 @@ static void lower_expr(CGen* g, RExpr* e, RStmtList* pre, LoweredExpr* out) {
       if (g->hadError)
         return;
       RExpr* le = l.expr;
-      if (expr_has_effect(g, le))
+      bool l_spilled = false;
+      if (expr_has_effect(g, le)) {
         le = spill_to_tmp(g, pre, le, op->line);
+        l_spilled = true;
+      }
       RStmtList* rpre = New(g->arena, RStmtList, 1);
       LoweredExpr r;
       lower_expr(g, *right, rpre, &r);
       if (g->hadError)
         return;
+      if (!l_spilled && (rpre->len > 0 || expr_has_effect(g, r.expr))) {
+        // Right has side effects or pre-statements: capture the left value
+        // before those statements run.
+        le = spill_to_tmp(g, pre, l.expr, op->line);
+      }
       append_list(g, pre, rpre);
       RExpr* re = r.expr;
       if (expr_has_effect(g, re))
@@ -915,26 +927,42 @@ static void lower_expr(CGen* g, RExpr* e, RStmtList* pre, LoweredExpr* out) {
       out->expr = newRExpr(g, RUnary(*op, x.expr));
     }
     of(RCall, callee, paren, args) {
+      RExprList* callArgs = *args;
+      isize n = callArgs->len + 1;
+      RStmtList** pres = New(g->arena, RStmtList*, n, NO_INIT);
+      RExpr** exprs = New(g->arena, RExpr*, n, NO_INIT);
+      pres[0] = New(g->arena, RStmtList, 1);
       LoweredExpr c;
-      lower_expr(g, *callee, pre, &c);
+      lower_expr(g, *callee, pres[0], &c);
       if (g->hadError)
         return;
-      RExpr* ce = c.expr;
-      if (expr_has_effect(g, ce))
-        ce = spill_to_tmp(g, pre, ce, paren->line);
-      RExprList* callArgs = *args;
-      RExprList* rargs = New(g->arena, RExprList, 1);
+      exprs[0] = c.expr;
       for (isize i = 0; i < callArgs->len; i++) {
-        RStmtList* apre = New(g->arena, RStmtList, 1);
+        pres[i + 1] = New(g->arena, RStmtList, 1);
         LoweredExpr a;
-        lower_expr(g, callArgs->data[i], apre, &a);
+        lower_expr(g, callArgs->data[i], pres[i + 1], &a);
         if (g->hadError)
           return;
-        append_list(g, pre, apre);
-        RExpr* ae = a.expr;
-        if (expr_has_effect(g, ae))
-          ae = spill_to_tmp(g, pre, ae, paren->line);
-        *Push(g->arena, rargs) = ae;
+        exprs[i + 1] = a.expr;
+      }
+      RExpr* ce = NULL;
+      RExprList* rargs = New(g->arena, RExprList, 1);
+      for (isize i = 0; i < n; i++) {
+        append_list(g, pre, pres[i]);
+        RExpr* ne = exprs[i];
+        bool later = false;
+        for (isize j = i + 1; j < n; j++) {
+          if (pres[j]->len > 0 || expr_has_effect(g, exprs[j])) {
+            later = true;
+            break;
+          }
+        }
+        if (expr_has_effect(g, ne) || later)
+          ne = spill_to_tmp(g, pre, ne, paren->line);
+        if (i == 0)
+          ce = ne;
+        else
+          *Push(g->arena, rargs) = ne;
       }
       out->expr = newRExpr(g, RCall(ce, *paren, rargs));
     }
@@ -1232,32 +1260,9 @@ static astr emit_indent(CGen* g, int depth) {
   return (astr){buf, n};
 }
 
-typedef Slice(astr) AstrParts;
-
-// Join rendered parts with a single allocation. Statement-list loops must
-// use this (not repeated astr_concat, which clones the whole output per
-// append and goes quadratic in program size).
-static astr join_parts(CGen* g, AstrParts* parts) {
-  isize total = 0;
-  for (isize i = 0; i < parts->len; i++)
-    total += parts->data[i].len;
-  char* buf = New(g->arena, char, total, NO_INIT);
-  isize off = 0;
-  for (isize i = 0; i < parts->len; i++) {
-    memcpy(buf + off, parts->data[i].data, (size_t)parts->data[i].len);
-    off += parts->data[i].len;
-  }
-  return (astr){buf, total};
-}
-
-static void push_part(CGen* g, AstrParts* parts, astr part) {
-  *Push(g->arena, parts) = part;
-}
-
-// Streaming writes: the top-level driver and function bodies go straight to
-// the output file statement-by-statement, so generated text never piles up in
-// the arena. Only nested fragments (blocks, branches) still join in memory,
-// bounded by nesting depth rather than program size.
+// Streaming writes: the driver and nested control flow go straight to the
+// output file statement-by-statement under scoped arenas, so generated text
+// never piles up in the long-lived arena.
 static void write_astr(CGen* g, astr s) {
   if (s.len > 0)
     fwrite(s.data, 1, (size_t)s.len, g->out);
@@ -1267,29 +1272,14 @@ static void write_str(CGen* g, const char* s) {
   fputs(s, g->out);
 }
 
+static astr emit_expr(CGen* g, RExpr* e);
 static astr emit_stmt(CGen* g, RStmt* s, int depth);
+static bool emit_stmt_stream(CGen* g, RStmt* s, int depth);
 
-// Emit one statement into a scratch scope, keeping only the cloned result in
-// the outer arena. Multi-statement loops must use this: a bare emit_stmt
-// leaves every transient (names, indents, sub-expression strings) committed
-// in the arena, so RSS grows with the sum of all temporaries instead of the
-// output size.
-static astr emit_stmt_kept(CGen* g, RStmt* s, int depth) {
-  Arena scratch[] = {*g->arena};
-  CGen sg = *g;
-  sg.arena = scratch;
-  astr tmp = emit_stmt(&sg, s, depth);
-  if (sg.hadError) {
-    g->hadError = true;
-    return (astr){0};
-  }
-  return astr_clone(g->arena, tmp);  // copy out before the scratch is dropped
-}
-
-// Stream one statement, discarding its transient text when it returns. The
-// caller supplies any framing (indent/newline) itself.
-static bool emit_stmt_stream(CGen* g, RStmt* s, int depth) {
-  Arena scratch[] = {*g->arena};
+// Write a plain statement through a scoped scratch so transients do not
+// outlive it. The caller supplies any framing (newline) itself.
+static bool emit_plain_stmt_stream(CGen* g, RStmt* s, int depth) {
+  ScopedTo(g->arena, scratch);
   CGen sg = *g;
   sg.arena = scratch;
   astr text = emit_stmt(&sg, s, depth);
@@ -1299,6 +1289,156 @@ static bool emit_stmt_stream(CGen* g, RStmt* s, int depth) {
   }
   write_astr(g, text);
   return true;
+}
+
+static void write_indent_file(CGen* g, int depth) {
+  for (int i = 0; i < depth; i++)
+    write_str(g, "  ");
+}
+
+static bool emit_expr_scoped(CGen* g, RExpr* e) {
+  ScopedTo(g->arena, scratch);
+  CGen sg = *g;
+  sg.arena = scratch;
+  astr text = emit_expr(&sg, e);
+  if (sg.hadError) {
+    g->hadError = true;
+    return false;
+  }
+  write_astr(g, text);
+  return true;
+}
+
+// Stream a branch/block directly to the file so a large nested body does not
+// need to be assembled in one scratch buffer.
+static bool emit_branch_stream(CGen* g, RStmt* s, int depth) {
+  match(*s) {
+    of(RBlock, statements) {
+      RStmtList* body = *statements;
+      write_str(g, "{\n");
+      for (isize i = 0; i < body->len; i++) {
+        if (!emit_stmt_stream(g, body->data[i], depth + 1))
+          return false;
+        write_str(g, "\n");
+      }
+      write_indent_file(g, depth);
+      write_str(g, "}");
+      return true;
+    }
+    of(RExpression, expression) {
+      (void)expression;
+    }
+    of(RFunDecl, name, uid, funcId, params, body) {
+      (void)name;
+      (void)uid;
+      (void)funcId;
+      (void)params;
+      (void)body;
+    }
+    of(RIf, condition, thenBranch, elseBranch) {
+      (void)condition;
+      (void)thenBranch;
+      (void)elseBranch;
+    }
+    of(RPrint, expression) {
+      (void)expression;
+    }
+    of(RReturn, keyword, value) {
+      (void)keyword;
+      (void)value;
+    }
+    of(RVarDecl, token, uid, initializer) {
+      (void)token;
+      (void)uid;
+      (void)initializer;
+    }
+    of(RWhile, condition, body, pre) {
+      (void)condition;
+      (void)body;
+      (void)pre;
+    }
+  }
+  return emit_stmt_stream(g, s, depth);
+}
+
+// Stream one statement, discarding its transient text when it returns. The
+// caller supplies any framing (newline) itself. Control flow streams its
+// blocks directly and keeps only per-expression/per-plain-statement scopes.
+static bool emit_stmt_stream(CGen* g, RStmt* s, int depth) {
+  if (g->hadError)
+    return false;
+  match(*s) {
+    of(RBlock, statements) {
+      (void)statements;
+      write_indent_file(g, depth);
+      return emit_branch_stream(g, s, depth);
+    }
+    of(RExpression, expression) {
+      (void)expression;
+      return emit_plain_stmt_stream(g, s, depth);
+    }
+    of(RFunDecl, name, uid, funcId, params, body) {
+      (void)name;
+      (void)uid;
+      (void)funcId;
+      (void)params;
+      (void)body;
+      return emit_plain_stmt_stream(g, s, depth);
+    }
+    of(RIf, condition, thenBranch, elseBranch) {
+      write_indent_file(g, depth);
+      write_str(g, "if (!lox_is_falsey(");
+      if (!emit_expr_scoped(g, *condition))
+        return false;
+      write_str(g, ")) ");
+      if (!emit_branch_stream(g, *thenBranch, depth))
+        return false;
+      if (*elseBranch != NULL) {
+        write_str(g, " else ");
+        if (!emit_branch_stream(g, *elseBranch, depth))
+          return false;
+      }
+      return true;
+    }
+    of(RPrint, expression) {
+      (void)expression;
+      return emit_plain_stmt_stream(g, s, depth);
+    }
+    of(RReturn, keyword, value) {
+      (void)keyword;
+      (void)value;
+      return emit_plain_stmt_stream(g, s, depth);
+    }
+    of(RVarDecl, token, uid, initializer) {
+      (void)token;
+      (void)uid;
+      (void)initializer;
+      return emit_plain_stmt_stream(g, s, depth);
+    }
+    of(RWhile, condition, body, pre) {
+      RStmtList* preStmts = *pre;
+      write_indent_file(g, depth);
+      write_str(g, "for (;;) {\n");
+      for (isize i = 0; i < preStmts->len; i++) {
+        if (!emit_stmt_stream(g, preStmts->data[i], depth + 1))
+          return false;
+        write_str(g, "\n");
+      }
+      write_indent_file(g, depth + 1);
+      write_str(g, "if (lox_is_falsey(");
+      if (!emit_expr_scoped(g, *condition))
+        return false;
+      write_str(g, ")) break;\n");
+      write_indent_file(g, depth + 1);
+      if (!emit_branch_stream(g, *body, depth + 1))
+        return false;
+      write_str(g, "\n");
+      write_indent_file(g, depth);
+      write_str(g, "}");
+      return true;
+    }
+  }
+  return false;
 }
 
 static astr emit_cstring(CGen* g, const char* chars, int length) {
@@ -1504,87 +1644,15 @@ static astr emit_expr(CGen* g, RExpr* e) {
   return (astr){0}; /* unreachable */
 }
 
-static astr emit_stmt(CGen* g, RStmt* s, int depth);
-
-static astr emit_block_body(CGen* g, RStmtList* statements, int depth) {
-  astr out = astr("{\n");
-  AstrParts* parts = New(g->arena, AstrParts, 1);
-  Reserve(g->arena, parts, statements->len * 2 + 3);
-  push_part(g, parts, out);
-  for (isize i = 0; i < statements->len; i++) {
-    astr one = emit_stmt_kept(g, statements->data[i], depth + 1);
-    if (g->hadError)
-      return (astr){0};
-    push_part(g, parts, one);
-    push_part(g, parts, astr("\n"));
-  }
-  push_part(g, parts, emit_indent(g, depth));
-  push_part(g, parts, astr("}"));
-  return join_parts(g, parts);
-}
-
-// Branches are Blocks after lowering; a bare stmt still emits correctly.
-static astr emit_branch(CGen* g, RStmt* s, int depth) {
-  match(*s) {
-    of(RBlock, statements) {
-      return emit_block_body(g, *statements, depth);
-    }
-    of(RExpression, expression) {
-      (void)expression;
-    }
-    of(RFunDecl, name, uid, funcId, params, body) {
-      (void)name;
-      (void)uid;
-      (void)funcId;
-      (void)params;
-      (void)body;
-    }
-    of(RIf, condition, thenBranch, elseBranch) {
-      (void)condition;
-      (void)thenBranch;
-      (void)elseBranch;
-    }
-    of(RPrint, expression) {
-      (void)expression;
-    }
-    of(RReturn, keyword, value) {
-      (void)keyword;
-      (void)value;
-    }
-    of(RVarDecl, token, uid, initializer) {
-      (void)token;
-      (void)uid;
-      (void)initializer;
-    }
-    of(RWhile, condition, body, pre) {
-      (void)condition;
-      (void)body;
-      (void)pre;
-    }
-  }
-  return emit_stmt(g, s, depth);
-}
-
 static astr emit_stmt(CGen* g, RStmt* s, int depth) {
   if (g->hadError)
     return (astr){0};
   astr ind = emit_indent(g, depth);
   match(*s) {
     of(RBlock, statements) {
-      RStmtList* body = *statements;
-      AstrParts* parts = New(g->arena, AstrParts, 1);
-      Reserve(g->arena, parts, body->len * 2 + 3);
-      push_part(g, parts, astr_concat(g->arena, ind, astr("{\n")));
-      for (isize i = 0; i < body->len; i++) {
-        astr one = emit_stmt_kept(g, body->data[i], depth + 1);
-        if (g->hadError)
-          return (astr){0};
-        push_part(g, parts, one);
-        push_part(g, parts, astr("\n"));
-      }
-      push_part(g, parts, emit_indent(g, depth));
-      push_part(g, parts, astr("}"));
-      return join_parts(g, parts);
+      (void)statements;
+      Assert(false && "control statements must stream");
+      return (astr){0};
     }
     of(RExpression, expression) {
       astr out = astr_concat(g->arena, ind, emit_expr(g, *expression));
@@ -1613,8 +1681,8 @@ static astr emit_stmt(CGen* g, RStmt* s, int depth) {
       }
       code = astr_concat(
           g->arena, code,
-          astr_format(g->arena, "ObjCFun* _lox_cf_%d = newCFun(\"%.*s\", %d, %d, lox_fn_%d, %d);\n", *uid,
-                      name->length, name->start, name->length, arity, *uid, nup));
+          astr_format(g->arena, "ObjCFun* _lox_cf_%d = newCFun(\"%.*s\", %d, %d, lox_fn_%d, %d);\n", *funcId,
+                      name->length, name->start, name->length, arity, *funcId, nup));
       for (int k = 0; k < nup; k++) {
         int cap = 0;
         for (isize i = 0; i < g->envs->len; i++) {
@@ -1624,7 +1692,7 @@ static astr emit_stmt(CGen* g, RStmt* s, int depth) {
           }
         }
         code = astr_concat(g->arena, code, ind);
-        code = astr_concat(g->arena, code, astr_format(g->arena, "_lox_cf_%d->upvalues[%d] = ", *uid, k));
+        code = astr_concat(g->arena, code, astr_format(g->arena, "_lox_cf_%d->upvalues[%d] = ", *funcId, k));
         code = astr_concat(g->arena, code, emit_cell_ptr(g, cap));
         if (g->hadError)
           return (astr){0};
@@ -1633,32 +1701,26 @@ static astr emit_stmt(CGen* g, RStmt* s, int depth) {
       code = astr_concat(g->arena, code, ind);
       if (boxed) {
         code = astr_concat(g->arena, code, emit_name(g, *name, *uid));
-        code = astr_concat(g->arena, code, astr_format(g->arena, "->value = OBJ_VAL(_lox_cf_%d);", *uid));
+        code = astr_concat(g->arena, code, astr_format(g->arena, "->value = OBJ_VAL(_lox_cf_%d);", *funcId));
       } else if (isGlobal) {
         code = astr_concat(g->arena, code, emit_name(g, *name, *uid));
-        code = astr_concat(g->arena, code, astr_format(g->arena, " = OBJ_VAL(_lox_cf_%d);\n", *uid));
+        code = astr_concat(g->arena, code, astr_format(g->arena, " = OBJ_VAL(_lox_cf_%d);\n", *funcId));
         code = astr_concat(g->arena, code, ind);
         code = astr_concat(g->arena, code, emit_dname(g, *name, *uid));
         code = astr_concat(g->arena, code, astr(" = true;"));
       } else {
         code = astr_concat(g->arena, code, astr("Value "));
         code = astr_concat(g->arena, code, emit_name(g, *name, *uid));
-        code = astr_concat(g->arena, code, astr_format(g->arena, " = OBJ_VAL(_lox_cf_%d);", *uid));
+        code = astr_concat(g->arena, code, astr_format(g->arena, " = OBJ_VAL(_lox_cf_%d);", *funcId));
       }
       return code;
     }
     of(RIf, condition, thenBranch, elseBranch) {
-      astr out = astr_concat(g->arena, ind, astr("if (!lox_is_falsey("));
-      out = astr_concat(g->arena, out, emit_expr(g, *condition));
-      if (g->hadError)
-        return (astr){0};
-      out = astr_concat(g->arena, out, astr(")) "));
-      out = astr_concat(g->arena, out, emit_branch(g, *thenBranch, depth));
-      if (*elseBranch != NULL) {
-        out = astr_concat(g->arena, out, astr(" else "));
-        out = astr_concat(g->arena, out, emit_branch(g, *elseBranch, depth));
-      }
-      return out;
+      (void)condition;
+      (void)thenBranch;
+      (void)elseBranch;
+      Assert(false && "control statements must stream");
+      return (astr){0};
     }
     of(RPrint, expression) {
       astr out = astr_concat(g->arena, ind, astr("lox_print("));
@@ -1712,28 +1774,11 @@ static astr emit_stmt(CGen* g, RStmt* s, int depth) {
       return astr_concat(g->arena, out, astr(";"));
     }
     of(RWhile, condition, body, pre) {
-      RStmtList* preStmts = *pre;
-      AstrParts* parts = New(g->arena, AstrParts, 1);
-      Reserve(g->arena, parts, preStmts->len * 2 + 10);
-      push_part(g, parts, astr_concat(g->arena, ind, astr("for (;;) {\n")));
-      for (isize i = 0; i < preStmts->len; i++) {
-        push_part(g, parts, emit_stmt_kept(g, preStmts->data[i], depth + 1));
-        if (g->hadError)
-          return (astr){0};
-        push_part(g, parts, astr("\n"));
-      }
-      push_part(g, parts, emit_indent(g, depth + 1));
-      push_part(g, parts, astr("if (lox_is_falsey("));
-      push_part(g, parts, emit_expr(g, *condition));
-      if (g->hadError)
-        return (astr){0};
-      push_part(g, parts, astr(")) break;\n"));
-      push_part(g, parts, emit_indent(g, depth + 1));
-      push_part(g, parts, emit_branch(g, *body, depth + 1));
-      push_part(g, parts, astr("\n"));
-      push_part(g, parts, ind);
-      push_part(g, parts, astr("}"));
-      return join_parts(g, parts);
+      (void)condition;
+      (void)body;
+      (void)pre;
+      Assert(false && "control statements must stream");
+      return (astr){0};
     }
   }
   return (astr){0}; /* unreachable */
@@ -1807,7 +1852,7 @@ static void collect_funs_stmt(CGen* g, RStmt* s, CgenFunList* out) {
 // RSS.
 static void emit_function(CGen* g, CgenFun* f) {
   write_astr(g, astr_format(
-                   g->arena, "static Value lox_fn_%d(ObjCFun* self, Value* args, int argCount, int callLine) {\n", f->uid));
+                   g->arena, "static Value lox_fn_%d(ObjCFun* self, Value* args, int argCount, int callLine) {\n", f->funcId));
   write_astr(g, astr_format(g->arena, "  if (argCount != %d) lox_arity(callLine, %d, argCount);\n",
                             (int)f->params->len, (int)f->params->len));
   for (isize i = 0; i < f->params->len; i++) {
@@ -1879,30 +1924,27 @@ bool cgen_write_c(FILE* out, Arena* arena, StmtList* prog) {
   CgenBinding clockBind = {clockTok.start, clockTok.length, g.clockUid};
   *Push(arena, top->bindings) = clockBind;
 
-  // Hoist top-level function names so siblings (incl. forward references
-  // like mutual recursion) resolve. Reuses the same AST node on resolve.
+  // Predeclare every top-level variable and function so references share
+  // one runtime-checked global slot per name regardless of declaration
+  // order or redefinition.
   for (isize i = 0; i < prog->len; i++) {
     match(*prog->data[i]) {
       of(Function, name, params, body) {
         (void)params;
         (void)body;
-        CgenBinding b = {name->start, name->length, 0};
-        bool already = false;
-        for (isize j = 0; j < top->bindings->len; j++) {
-          if (top->bindings->data[j].start == name->start && top->bindings->data[j].length == name->length) {
-            already = true;
-            break;
-          }
-        }
-        if (!already) {
-          int uid = new_uid(&g, 0, *name, true);
-          b.uid = uid;
-          *Push(arena, top->bindings) = b;
-        }
+        if (scope_bind(&g, top, *name) == g.clockUid)
+          g.clockDeclared = true;
+      }
+      of(Var, name, initializer) {
+        (void)initializer;
+        if (scope_bind(&g, top, *name) == g.clockUid)
+          g.clockDeclared = true;
       }
       otherwise {
       }
     }
+    if (g.hadError)
+      return false;
   }
 
   RStmtList* resolved = New(arena, RStmtList, 1);
@@ -1934,8 +1976,8 @@ bool cgen_write_c(FILE* out, Arena* arena, StmtList* prog) {
     if (!uid_is_global(&g, uid))
       continue;
     if (uid == g.clockUid) {
-      bool used = false;
-      for (isize i = 0; i < g.useUid->len; i++) {
+      bool used = g.clockDeclared;
+      for (isize i = 0; i < g.useUid->len && !used; i++) {
         if (g.useUid->data[i] == uid) {
           used = true;
           break;
@@ -1945,7 +1987,7 @@ bool cgen_write_c(FILE* out, Arena* arena, StmtList* prog) {
         continue;
     }
     Token tok = g.uidToken->data[uid - 1];
-    Arena scratch[] = {*g.arena};
+    ScopedTo(g.arena, scratch);
     CGen sg = g;
     sg.arena = scratch;
     write_str(&sg, "static Value ");
@@ -1960,17 +2002,17 @@ bool cgen_write_c(FILE* out, Arena* arena, StmtList* prog) {
   }
   write_str(&g, "\n");
   for (isize i = 0; i < funs->len; i++) {
-    Arena scratch[] = {*g.arena};
+    ScopedTo(g.arena, scratch);
     CGen sg = g;
     sg.arena = scratch;
     write_astr(&sg, astr_format(
                       sg.arena,
                       "static Value lox_fn_%d(ObjCFun* self, Value* args, int argCount, int callLine);\n",
-                      funs->data[i].uid));
+                      funs->data[i].funcId));
   }
   write_str(&g, "\n");
   for (isize i = 0; i < funs->len; i++) {
-    Arena scratch[] = {*g.arena};
+    ScopedTo(g.arena, scratch);
     CGen sg = g;
     sg.arena = scratch;
     emit_function(&sg, &funs->data[i]);
@@ -1987,7 +2029,7 @@ bool cgen_write_c(FILE* out, Arena* arena, StmtList* prog) {
   for (isize i = 0; i < g.useUid->len; i++) {
     if (g.useUid->data[i] == g.clockUid) {
       Token tok = g.uidToken->data[g.clockUid - 1];
-      Arena scratch[] = {*g.arena};
+      ScopedTo(g.arena, scratch);
       CGen sg = g;
       sg.arena = scratch;
       write_str(&sg, "  ");

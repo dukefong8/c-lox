@@ -12,17 +12,19 @@ fast with `unsupported '…'` plus line.
   `Block`/`While`.) `Return` is allowed only inside `fun` ("Can't return
   from top-level code.").
 - `resolve-scopes`: `L_core` → `L_res`. Every binding becomes
-  `_lox_<name>_<uid>`; initializers resolve in the enclosing scope; a later
-  declaration in the same SCRIPT scope shadows earlier ones (global
-  semantics). Same-scope duplicates in local scopes and self-initializers
-  are compile errors, mirroring the VM. Top-level `fun` names are hoisted
-  so siblings resolve forward references (mutual recursion); capture
-  analysis marks every non-global uid used outside its declaring function.
+  `_lox_<name>_<uid>`. Top-level variable and function names are predeclared
+  into one shared script-global slot per name, so forward references,
+  initializer redefinitions, and function redefinitions all use the same
+  runtime-checked global. Same-scope duplicates in local scopes and
+  self-initializers are compile errors, mirroring the VM; capture analysis
+  marks every non-global uid used outside its declaring function.
 - `lower-logical`: `L_res` → `L_flat`. Expression lowering returns
   `[preStmts, expr]`; RHS pre-statements land *inside* the branch; `and` enters
   on a bare temp, `or` on `!temp`; branches normalize to `Block`s. Call
-  args lower left-to-right (callee first); function bodies and `return`
-  values recurse.
+  args lower left-to-right (callee first), spilling effectful values and
+  pure values needed before later effects or pre-statements; binary
+  operands are spilled the same way. Function bodies and `return` values
+  recurse.
 - `emit-c`: `L_flat` → C text streamed to the output file (no retained
   output buffer). Every Lox function becomes a file-scope C function plus
   an `ObjCFun` value (new `OBJ_CFUN` runtime type for identity,
@@ -46,9 +48,10 @@ fast with `unsupported '…'` plus line.
   the shared runtime for legacy `cgen.c`. This is an accepted standalone fork:
   both runtimes keep matching Value/object/cell semantics and error behavior,
   and regression tests compile Goose-emitted C with `-Wall -Wextra -Werror`.
-- C argument evaluation order is unspecified, so effectful operands are
-  spilled to temps left-to-right in `lower-logical` (`RBinary`/`RCall`);
-  pure operands stay inline. Proven by differential runs against `./main`.
+- C argument evaluation order is unspecified, so effectful operands, and
+  pure operands followed by effects or pre-statements, are spilled to temps
+  left-to-right in `lower-logical` (`RBinary`/`RCall`). Proven by
+  differential runs against `./main`.
 - String literals live on the VM heap via `copyString`, freed by `lox_free`.
 - Short-circuit laziness survives lowering both polarities (`[false,0]`,
   `[true,0]` with the RHS never running).
@@ -64,8 +67,8 @@ fast with `unsupported '…'` plus line.
   strings, chunks, tables) and `LoxCell`s keep using `malloc`/`realloc`/`free`,
   so the interpreter retains the book's normal mark-sweep reclamation. The
   compiler treats `Arena` as an abstract type: it allocates with `New`,
-  scopes scratch work in a stack copy (`Arena scratch[] = {*arena}`, per
-  arena.h's manual-block pattern), and never reads its fields.
+  scopes temporary work with `ScopedTo(arena, scratch)`, and never reads its
+  fields.
 - Transitive captures need no runtime chain walk: each function's env is
   computed from whole-subtree uses, so ancestor frames re-export cells their
   nested closures close over.
@@ -95,31 +98,32 @@ descriptor-value locals or `ListElem` aliases. Lists are read by index
 `Expr*`/`Stmt*`/`RExpr*` objects, never pointers into a list's backing block.
 
 Lists whose final size is known are `Reserve`d up front (`resolve_list`,
-`lower_body`, `append_list`, block emitters, uid/use tables via a declaration
-pre-count): node allocations between pushes would otherwise force every
+`lower_body`, `append_list`, uid/use tables via a declaration pre-count): node allocations between pushes would otherwise force every
 geometric regrowth to relocate and orphan its backing (~2x garbage pinned
 until the arena is released).
 
 ## RSS discipline (peak < 512 MB on million-statement inputs)
 
-- `emit-c` streams: the driver (`cgen_write_c`) writes each top-level
-  statement and each function body straight to the output file inside a
-  per-item scratch scope (a stack `Arena` copy, per arena.h's manual-block
-  pattern), so generated text never
-  accumulates in the arena. Only nested fragments (blocks, branches) still
-  join in memory, bounded by nesting depth rather than program size. All
-  checking passes run before the first byte is written, so a failed
-  check/resolve/lower still writes nothing.
+- `emit-c` streams: the driver (`cgen_write_c`) writes top-level statements,
+  function bodies, and nested control-flow blocks/branches straight to the
+  output file under `ScopedTo` temporary arenas, so generated text never
+  accumulates in the long-lived arena. All checking passes run before the
+  first byte is written, so a failed check/resolve/lower still writes
+  nothing.
 - The source text, AST, and cgen IR share one arena, reset between inputs.
   Peak RSS is the high-water of the largest single input's full compile, not
   the sum across files.
 - `--emit-c` accepts several paths in one run. Each program is written next
   to its source as `<name>.c`; the same arena is reset before each input and
   released after the last one.
-- A scratch scope bumps only its local arena copy, leaving the outer cursor
-  where it was; the next scope reuses the same (already-committed) region. `arena_release`
-  `munmap`s the whole reservation at the end, so RSS tracks the high-water
-  live set instead of cumulative allocation.
+- A `ScopedTo` child bumps a temporary cursor over the parent's unused space
+  and leaves the parent watermark fixed; under `OOM_COMMIT` its exit
+  decommits any pages the child committed above the parent's committed end.
+  The emitter streams nested blocks/branches directly to the file and uses
+  scoped arenas only for per-expression/per-plain-statement temporaries, so a
+  large loop/block body does not assemble in memory. `arena_release` `munmap`s
+  the whole reservation at the end, so RSS tracks the high-water live set
+  instead of cumulative allocation.
 
 ## Pointers
 
