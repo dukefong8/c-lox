@@ -281,13 +281,17 @@ fn run_vm() -> bool {
             let idx = code[ip] as i32;
             ip += 1;
             let name_id = as_str_id(const_values[cbase + idx]);
-            if global_is_defined(name_id) {
-                vm_stack[top] = global_values[name_id];
-                top += 1;
-            } else {
+            if name_id < 0 || name_id >= globals.len {
                 call_frames[fi].ip = ip;
                 return vm_fail_undefined(name_id);
             }
+            let slot = globals[name_id];
+            if !slot.defined {
+                call_frames[fi].ip = ip;
+                return vm_fail_undefined(name_id);
+            }
+            vm_stack[top] = slot.value;
+            top += 1;
         } else if op == OP_DEFINE_GLOBAL {
             let idx = code[ip] as i32;
             ip += 1;
@@ -298,12 +302,15 @@ fn run_vm() -> bool {
             let idx = code[ip] as i32;
             ip += 1;
             let name_id = as_str_id(const_values[cbase + idx]);
-            if global_is_defined(name_id) {
-                global_values[name_id] = vm_stack[top - 1];
-            } else {
+            if name_id < 0 || name_id >= globals.len {
                 call_frames[fi].ip = ip;
                 return vm_fail_undefined(name_id);
             }
+            if !globals[name_id].defined {
+                call_frames[fi].ip = ip;
+                return vm_fail_undefined(name_id);
+            }
+            globals[name_id].value = vm_stack[top - 1];
         } else if op == OP_GET_UPVALUE {
             let slot = code[ip] as i32;
             ip += 1;

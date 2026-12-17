@@ -34,8 +34,13 @@ var str_bytes = slice_pool<u8> {};
 var strs = slot_pool<StringObj> {};
 var intern_buckets: i32[>..] = [];
 var intern_count: i64 = 0;
-var global_values: Value[>..] = [];
-var global_defined: u8[>..] = [];
+// One slot keeps the value and defined bit together: one array index and
+// one cache line per global access.
+struct GlobalSlot {
+    value: Value = Value.Nil,
+    defined: bool = false,
+}
+var globals: GlobalSlot[>..] = [];
 
 // --- strings -------------------------------------------------------------
 
@@ -158,19 +163,11 @@ fn copy_string(chars: const u8[:]) -> i32 {
 
 // --- global slots --------------------------------------------------------
 
-inline fn global_is_defined(name_id: i32) -> bool {
-    if name_id < 0 { return false; }
-    if name_id >= global_defined.len { return false; }
-    return global_defined[name_id] != 0;
-}
-
 fn global_define(name_id: i32, v: Value) {
-    while global_values.len <= name_id {
-        global_values.push(Value.Nil);
-        global_defined.push(0);
+    while globals.len <= name_id {
+        globals.push(GlobalSlot { .. });
     }
-    global_values[name_id] = v;
-    global_defined[name_id] = 1;
+    globals[name_id] = GlobalSlot { value: v, defined: true };
 }
 
 
@@ -180,8 +177,7 @@ fn heap_reset() {
     intern_count = 0;
     str_bytes.recycle_all();
     str_bytes.trim();
-    global_values.clear();
-    global_defined.clear();
+    globals.clear();
 }
 
 // --- mark-sweep collector ------------------------------------------------
@@ -349,10 +345,10 @@ fn gc_collect() {
     // Globals: each defined slot's name string keeps its id stable, and its
     // value is a root.
     var gi: i64 = 0;
-    while gi < global_values.len {
-        if gi < global_defined.len && global_defined[gi] != 0 {
+    while gi < globals.len {
+        if globals[gi].defined {
             gc_mark_string(gi as i32);
-            gc_mark_value(global_values[gi]);
+            gc_mark_value(globals[gi].value);
         }
         gi += 1;
     }
