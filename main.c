@@ -205,6 +205,7 @@ int main(int argc, char* argv[]) {
     runFile(argv[1]);
   } else {
     fprintf(stderr, "Usage: clox [path] [--emit-c path...]\n");
+    exit(64);
   }
 
   freeVM();

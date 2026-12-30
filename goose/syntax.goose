@@ -103,6 +103,16 @@ const OP_CALL: u8 = 25;
 const OP_CLOSURE: u8 = 26;
 const OP_CLOSE_UPVALUE: u8 = 27;
 const OP_RETURN: u8 = 28;
+const OP_GET_PROPERTY: u8 = 29;
+const OP_SET_PROPERTY: u8 = 30;
+const OP_GET_SUPER: u8 = 31;
+const OP_CLASS: u8 = 32;
+const OP_INHERIT: u8 = 33;
+const OP_METHOD: u8 = 34;
+const OP_INVOKE: u8 = 35;
+const OP_SUPER_INVOKE: u8 = 36;
 
 const TYPE_FUNCTION: i32 = 0;
 const TYPE_SCRIPT: i32 = 1;
+const TYPE_METHOD: i32 = 2;
+const TYPE_INITIALIZER: i32 = 3;

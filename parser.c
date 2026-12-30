@@ -3,6 +3,7 @@
 #include <setjmp.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include "common.h"
 #include "debug.h"
@@ -199,7 +200,10 @@ void printExpr(Expr* expr) {
     return;
   }
   match(*expr) {
-    of(Literal, value) printValue(*value);
+    of(Literal, token, value) {
+      (void)token;
+      printValue(*value);
+    }
     of(Assign, name, value) {
       printf("(assign %.*s ", name->length, name->start);
       printExpr(*value);
@@ -240,7 +244,8 @@ void printExpr(Expr* expr) {
       printExpr(*right);
       printf(")");
     }
-    of(Set, object, name, value) {
+    of(Set, object, name, value, endLine) {
+      (void)endLine;
       printf("(set ");
       printExpr(*object);
       printf(" %.*s ", name->length, name->start);
@@ -345,7 +350,11 @@ void printStmt(Stmt* stmt) {
       }
       printf(")");
     }
-    of(While, condition, body) {
+    of(While, condition, body, end, headerEnd, hadCondition, hadIncrement) {
+      (void)end;
+      (void)headerEnd;
+      (void)hadCondition;
+      (void)hadIncrement;
       printf("(while ");
       printExpr(*condition);
       printf(" ");
@@ -460,6 +469,10 @@ static Stmt* classDeclaration(void) {
   if (match1(TOKEN_LESS)) {
     Token superName = consume(TOKEN_IDENTIFIER, "Expect superclass name.");
     superclass = newExpr(Variable(superName));
+    if (superName.length == name.length &&
+        memcmp(superName.start, name.start, (size_t)name.length) == 0) {
+      error(superName, "A class can't inherit from itself.");
+    }
   }
 
   consume(TOKEN_LEFT_BRACE, "Expect '{' before class body.");
@@ -582,8 +595,9 @@ static Stmt* whileStatement(void) {
   Expr* condition = expression();
   consume(TOKEN_RIGHT_PAREN, "Expect ')' after condition.");
   Stmt* body = statement();
+  Token end = previous();
 
-  return newStmt(While(condition, body));
+  return newStmt(While(condition, body, end, end, true, false));
 }
 
 // forStmt → "for" "(" ( varDecl | exprStmt | ";" )
@@ -607,13 +621,16 @@ static Stmt* forStatement(void) {
   }
   consume(TOKEN_SEMICOLON, "Expect ';' after loop condition.");
 
+  bool hadCondition = condition != NULL;
   Expr* increment = NULL;
   if (!check(TOKEN_RIGHT_PAREN)) {
     increment = expression();
   }
-  consume(TOKEN_RIGHT_PAREN, "Expect ')' after for clauses.");
+  Token headerEnd = consume(TOKEN_RIGHT_PAREN, "Expect ')' after for clauses.");
+  bool hadIncrement = increment != NULL;
 
   Stmt* body = statement();
+  Token end = previous();
 
   if (increment != NULL) {
     StmtList* seq = New(ast_arena, StmtList, 1);
@@ -623,9 +640,10 @@ static Stmt* forStatement(void) {
   }
 
   if (condition == NULL) {
-    condition = newExpr(Literal(BOOL_VAL(true)));
+    condition = newExpr(Literal(end, BOOL_VAL(true)));
   }
-  body = newStmt(While(condition, body));
+  body = newStmt(
+      While(condition, body, end, headerEnd, hadCondition, hadIncrement));
 
   if (initializer != NULL) {
     StmtList* seq = New(ast_arena, StmtList, 1);
@@ -668,7 +686,7 @@ static Expr* assignment(void) {
           return newExpr(Assign(*name, value));
         }
         of(Get, object, name) {
-          return newExpr(Set(*object, *name, value));
+          return newExpr(Set(*object, *name, value, previous().line));
         }
         otherwise {
           // Non-fatal like jlox ([no-throw]).
@@ -811,18 +829,22 @@ static Expr* call(void) {
 //         | IDENTIFIER | "(" expression ")"
 //         | "super" "." IDENTIFIER ;
 static Expr* primary(void) {
-  if (match1(TOKEN_FALSE)) return newExpr(Literal(BOOL_VAL(false)));
-  if (match1(TOKEN_TRUE)) return newExpr(Literal(BOOL_VAL(true)));
-  if (match1(TOKEN_NIL)) return newExpr(Literal(NIL_VAL));
+  if (match1(TOKEN_FALSE))
+    return newExpr(Literal(previous(), BOOL_VAL(false)));
+  if (match1(TOKEN_TRUE))
+    return newExpr(Literal(previous(), BOOL_VAL(true)));
+  if (match1(TOKEN_NIL)) return newExpr(Literal(previous(), NIL_VAL));
 
   if (match1(TOKEN_NUMBER)) {
-    double number = strtod(previous().start, NULL);
-    return newExpr(Literal(NUMBER_VAL(number)));
+    Token tok = previous();
+    double number = strtod(tok.start, NULL);
+    return newExpr(Literal(tok, NUMBER_VAL(number)));
   }
 
   if (match1(TOKEN_STRING)) {
     Token str = previous();
-    return newExpr(Literal(OBJ_VAL(copyString(str.start + 1, str.length - 2))));
+    return newExpr(
+        Literal(str, OBJ_VAL(copyString(str.start + 1, str.length - 2))));
   }
 
   if (match1(TOKEN_SUPER)) {

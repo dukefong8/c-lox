@@ -31,7 +31,7 @@ enum PExpr {
     Get { name: Tok, object: i32 },
     Grouping { expr: i32 },
     Logical { op: Tok, left: i32, right: i32 },
-    Set { name: Tok, object: i32, value: i32 },
+    Set { name: Tok, object: i32, value: i32, line: i32 },
     Super { keyword: Tok, method: Tok },
     This { keyword: Tok },
     Unary { op: Tok, operand: i32 },
@@ -48,7 +48,7 @@ enum PStmt {
     Print { expr: i32 },
     Return { keyword: Tok, value: i32 },
     Var { name: Tok, init: i32 },
-    While { cond: i32, body: i32 },
+    While { cond: i32, body: i32, end: Tok, header_end: Tok, had_condition: bool, had_increment: bool },
 }
 
 // Resolved/lowered IR expressions. No OOP variants survive check-core.
@@ -61,11 +61,17 @@ enum RExpr {
     Logical { op: Tok, left: i32, right: i32 },
     Unary { op: Tok, operand: i32 },
     Call { paren: Tok, callee: i32, args: i32 },
+    Get { name: Tok, object: i32 },
+    Set { name: Tok, object: i32, value: i32, line: i32 },
+    Invoke { name: Tok, paren: Tok, object: i32, args: i32 },
+    Super { keyword: Tok, method: Tok, this_uid: i32, super_uid: i32 },
+    SuperInvoke { keyword: Tok, method: Tok, paren: Tok, this_uid: i32, super_uid: i32, args: i32 },
 }
 
 // Resolved/lowered IR statements.
 enum RStmt {
     Block { stmts: i32 },
+    Class { name: Tok, uid: i32, super_expr: i32, super_token: Tok, super_uid: i32, methods: i32 },
     Expression { expr: i32 },
     FunDecl { name: Tok, params: i32, body: i32, uid: i32, fid: i32 },
     If { cond: i32, then_branch: i32, else_branch: i32 },
@@ -79,28 +85,59 @@ struct ListDesc { head: i32 = -1, tail: i32 = -1 }
 struct ListCell { val: i32 = 0, next: i32 = -1 }
 struct ParamDesc { tok: Tok = Tok { .. }, uid: i32 = -1 }
 
-var cg_p_exprs: PExpr[>..] = [];
-var cg_p_expr_count: i64 = 0;
-var cg_p_stmts: PStmt[>..] = [];
-var cg_p_stmt_count: i64 = 0;
-var cg_r_exprs: RExpr[>..] = [];
-var cg_r_expr_count: i64 = 0;
-var cg_r_stmts: RStmt[>..] = [];
-var cg_r_stmt_count: i64 = 0;
-var cg_p_params: Tok[>..] = [];
-var cg_p_param_count: i64 = 0;
-var cg_lists: ListDesc[>..] = [];
-var cg_list_count: i64 = 0;
-var cg_cells: ListCell[>..] = [];
-var cg_cell_count: i64 = 0;
-var cg_params: ParamDesc[>..] = [];
-var cg_param_count: i64 = 0;
+struct RMethod {
+    name:           Tok  = Tok { .. },
+    func_id:        i32  = 0,
+    this_uid:       i32  = 0,
+    is_initializer: bool = false,
+    params:         i32  = -1,
+    body:           i32  = -1,
+}
+
+struct ClassCtx {
+    has_superclass: bool = false,
+    this_uid:       i32  = 0,
+    super_uid:      i32  = 0,
+    enclosing:      i32  = -1,
+}
+
+struct FunDesc {
+    name:           Tok  = Tok { .. },
+    func_id:        i32  = 0,
+    this_uid:       i32  = 0,
+    is_initializer: bool = false,
+    params:         i32  = -1,
+    body:           i32  = -1,
+}
+
+var cg_p_exprs:        PExpr[>..]     = [];
+var cg_p_expr_count:   i64            = 0;
+var cg_p_stmts:        PStmt[>..]     = [];
+var cg_p_stmt_count:   i64            = 0;
+var cg_r_exprs:        RExpr[>..]     = [];
+var cg_r_expr_count:   i64            = 0;
+var cg_r_stmts:        RStmt[>..]     = [];
+var cg_r_stmt_count:   i64            = 0;
+var cg_p_params:       Tok[>..]       = [];
+var cg_p_param_count:  i64            = 0;
+var cg_lists:          ListDesc[>..]  = [];
+var cg_list_count:     i64            = 0;
+var cg_cells:          ListCell[>..]  = [];
+var cg_cell_count:     i64            = 0;
+var cg_params:         ParamDesc[>..] = [];
+var cg_param_count:    i64            = 0;
+var cg_r_methods:      RMethod[>..]   = [];
+var cg_r_method_count: i64            = 0;
+var cg_fun_descs:      FunDesc[>..]   = [];
+var cg_fun_desc_count: i64            = 0;
 
 // Synthetic token text lives in source_store so every Tok resolves through
 // the same source offsets.
-var syn_tmp_start: i64 = -1;
-var syn_bang_start: i64 = -1;
+var syn_tmp_start:   i64 = -1;
+var syn_bang_start:  i64 = -1;
 var syn_clock_start: i64 = -1;
+var syn_this_start:  i64 = -1;
+var syn_super_start: i64 = -1;
 
 fn init_cgen_synth() {
     if syn_tmp_start >= 0 { return; }
@@ -110,6 +147,10 @@ fn init_cgen_synth() {
     source_store.append("!");
     syn_clock_start = source_store.len;
     source_store.append("clock");
+    syn_this_start = source_store.len;
+    source_store.append("this");
+    syn_super_start = source_store.len;
+    source_store.append("super");
 }
 
 fn cg_reset_arenas() {
@@ -121,6 +162,8 @@ fn cg_reset_arenas() {
     cg_list_count = 0;
     cg_cell_count = 0;
     cg_param_count = 0;
+    cg_r_method_count = 0;
+    cg_fun_desc_count = 0;
 }
 
 fn cg_alloc_pexpr(e: PExpr) -> i32 {
@@ -240,6 +283,39 @@ fn cg_alloc_param(tok: Tok, uid: i32) -> i32 {
     return id;
 }
 
+fn cg_alloc_rmethod(m: RMethod) -> i32 {
+    let id = cg_r_method_count as i32;
+    if cg_r_method_count < cg_r_methods.len {
+        cg_r_methods[cg_r_method_count] = m;
+    } else {
+        cg_r_methods.push(m);
+    }
+    cg_r_method_count += 1;
+    return id;
+}
+
+fn cg_alloc_class_ctx(c: ClassCtx) -> i32 {
+    let id = cg_class_ctx_count as i32;
+    if cg_class_ctx_count < cg_class_ctxs.len {
+        cg_class_ctxs[cg_class_ctx_count] = c;
+    } else {
+        cg_class_ctxs.push(c);
+    }
+    cg_class_ctx_count += 1;
+    return id;
+}
+
+fn cg_alloc_fun_desc(f: FunDesc) -> i32 {
+    let id = cg_fun_desc_count as i32;
+    if cg_fun_desc_count < cg_fun_descs.len {
+        cg_fun_descs[cg_fun_desc_count] = f;
+    } else {
+        cg_fun_descs.push(f);
+    }
+    cg_fun_desc_count += 1;
+    return id;
+}
+
 // --- tokens --------------------------------------------------------------
 
 fn cg_tok_text(t: Tok) -> const u8[:] {
@@ -277,11 +353,11 @@ fn cg_bang_token(line: i32) -> Tok {
 
 struct UidInfo { func: i32 = 0, flags: u8 = 0 }
 const UID_GLOBAL: u8 = 1;
-const UID_BOXED: u8 = 2;
+const UID_BOXED:  u8 = 2;
 
 var uid_info_tbl: UidInfo[>..] = [];
-var uid_toks: Tok[>..] = [];
-var uid_count: i32 = 0;
+var uid_toks:     Tok[>..]     = [];
+var uid_count:    i32          = 0;
 
 fn cg_reset_uids() { uid_count = 0; }
 
@@ -327,23 +403,24 @@ fn cg_uid_tok(uid: i32) -> Tok {
 
 struct Binding {
     start: i64 = 0,
-    len: i64 = 0,
-    uid: i32 = -1,
-    next: i32 = -1,
+    len:   i64 = 0,
+    uid:   i32 = -1,
+    next:  i32 = -1,
 }
 
 struct Scope {
-    head: i32 = -1,
-    tail: i32 = -1,
-    parent: i32 = -1,
-    fid: i32 = 0,
+    head:          i32  = -1,
+    tail:          i32  = -1,
+    parent:        i32  = -1,
+    fid:           i32  = 0,
     script_direct: bool = false,
+    local_slots:   i32  = 0,
 }
 
-var cg_bindings: Binding[>..] = [];
-var cg_binding_count: i64 = 0;
-var cg_scopes: Scope[>..] = [];
-var cg_scope_count: i64 = 0;
+var cg_bindings:      Binding[>..] = [];
+var cg_binding_count: i64          = 0;
+var cg_scopes:        Scope[>..]   = [];
+var cg_scope_count:   i64          = 0;
 
 fn cg_reset_scopes() {
     cg_binding_count = 0;
@@ -352,7 +429,7 @@ fn cg_reset_scopes() {
 
 fn cg_new_scope(parent: i32, fid: i32) -> i32 {
     let id = cg_scope_count as i32;
-    let s = Scope { head: -1, tail: -1, parent: parent, fid: fid, script_direct: false };
+    let s = Scope { head: -1, tail: -1, parent: parent, fid: fid, script_direct: false, local_slots: 0 };
     if cg_scope_count < cg_scopes.len {
         cg_scopes[cg_scope_count] = s;
     } else {
@@ -384,10 +461,20 @@ fn cg_scope_add(sid: i32, start: i64, len: i64, uid: i32) {
 // --- uses and function parents -------------------------------------------
 
 struct Use { uid: i32 = 0, user: i32 = 0 }
-var cg_uses: Use[>..] = [];
-var cg_use_count: i64 = 0;
-var cg_func_parent: i32[>..] = [];
-var cg_func_parent_count: i64 = 0;
+var cg_uses:              Use[>..] = [];
+var cg_use_count:         i64      = 0;
+var cg_func_parent:       i32[>..] = [];
+var cg_func_parent_count: i64      = 0;
+
+// Bytecode-compatibility limits and class/module state.
+var cg_const_counts:       i32[>..]      = [];
+var cg_local_counts:       i32[>..]      = [];
+var cg_upval_lids:         i32[>..]      = [];
+var cg_class_ctxs:         ClassCtx[>..] = [];
+var cg_class_ctx_count:    i64           = 0;
+var cgen_current_class:    i32           = -1;
+var cgen_emit_initializer: bool          = false;
+var cgen_clock_declared:   bool          = false;
 
 fn cg_reset_uses() {
     cg_use_count = 0;
@@ -415,21 +502,24 @@ fn cg_push_func_parent(parent: i32) {
 
 // --- shared cgen state ---------------------------------------------------
 
-var cgen_had_error: bool = false;
-var cgen_func_count: i32 = 0;
-var cgen_clock_uid: i32 = 0;
-var cgen_out: u8[>..] = [];
-var cgen_emit_func: i32 = 0;
+var cgen_had_error:  bool    = false;
+var cgen_func_count: i32     = 0;
+var cgen_clock_uid:  i32     = 0;
+var cgen_out:        u8[>..] = [];
+var cgen_emit_func:  i32     = 0;
 const CGEN_SINK_LIMIT: i64 = 49152;
-var cgen_sink_path: u8[>..] = [];
-var cgen_sink_active: bool = false;
-var cgen_sink_failed: bool = false;
+var cgen_sink_path:   u8[>..] = [];
+var cgen_sink_active: bool    = false;
+var cgen_sink_failed: bool    = false;
 
 fn cg_reset_all() {
     cgen_had_error = false;
     cgen_func_count = 0;
     cgen_clock_uid = 0;
     cgen_emit_func = 0;
+    cgen_emit_initializer = false;
+    cgen_current_class = -1;
+    cgen_clock_declared = false;
     cgen_out.clear();
     cgen_sink_path.clear();
     cgen_sink_active = false;
@@ -438,6 +528,8 @@ fn cg_reset_all() {
     syn_tmp_start = -1;
     syn_bang_start = -1;
     syn_clock_start = -1;
+    syn_this_start = -1;
+    syn_super_start = -1;
     cg_p_exprs.clear();
     cg_p_stmts.clear();
     cg_r_exprs.clear();
@@ -446,6 +538,13 @@ fn cg_reset_all() {
     cg_lists.clear();
     cg_cells.clear();
     cg_params.clear();
+    cg_r_methods.clear();
+    cg_fun_descs.clear();
+    cg_const_counts.clear();
+    cg_local_counts.clear();
+    cg_upval_lids.clear();
+    cg_class_ctxs.clear();
+    cg_class_ctx_count = 0;
     cg_reset_arenas();
     uid_info_tbl.clear();
     uid_toks.clear();
@@ -543,12 +642,12 @@ fn out_indent(depth: i32) {
 
 const PARSE_MAX_DECL_DEPTH: i32 = 64;
 
-var p_prev: Token = Token { .. };
-var p_cur: Token = Token { .. };
-var p_had_error: bool = false;
-var p_panic: bool = false;
-var p_thrown: bool = false;
-var p_decl_depth: i32 = 0;
+var p_prev:       Token = Token { .. };
+var p_cur:        Token = Token { .. };
+var p_had_error:  bool  = false;
+var p_panic:      bool  = false;
+var p_thrown:     bool  = false;
+var p_decl_depth: i32   = 0;
 
 fn ptok(t: Token) -> Tok {
     return t;
@@ -685,6 +784,9 @@ recursive fn p_class_declaration() -> i32 {
     if p_match(TK_LESS) {
         let super_name = p_consume(TK_IDENTIFIER, "Expect superclass name.");
         if p_thrown { return -1; }
+        if super_name.len == name.len && token_text(super_name) == token_text(name) {
+            p_error(super_name, "A class can't inherit from itself.");
+        }
         superclass = cg_alloc_pexpr(PExpr.Variable { name: ptok(super_name) });
     }
     p_consume(TK_LEFT_BRACE, "Expect '{' before class body.");
@@ -828,7 +930,11 @@ recursive fn p_while_statement() -> i32 {
     if p_thrown { return -1; }
     let body = p_statement();
     if p_thrown { return -1; }
-    return cg_alloc_pstmt(PStmt.While { cond: condition, body: body });
+    let end = ptok(p_prev);
+    return cg_alloc_pstmt(PStmt.While {
+        cond: condition, body: body, end: end,
+        header_end: end, had_condition: true, had_increment: false,
+    });
 }
 
 recursive fn p_for_statement() -> i32 {
@@ -851,6 +957,7 @@ recursive fn p_for_statement() -> i32 {
         condition = p_expression();
         if p_thrown { return -1; }
     }
+    let had_condition = condition >= 0;
     p_consume(TK_SEMICOLON, "Expect ';' after loop condition.");
     if p_thrown { return -1; }
 
@@ -859,11 +966,13 @@ recursive fn p_for_statement() -> i32 {
         increment = p_expression();
         if p_thrown { return -1; }
     }
-    p_consume(TK_RIGHT_PAREN, "Expect ')' after for clauses.");
+    let had_increment = increment >= 0;
+    let right_paren = p_consume(TK_RIGHT_PAREN, "Expect ')' after for clauses.");
     if p_thrown { return -1; }
 
     var body = p_statement();
     if p_thrown { return -1; }
+    let end = ptok(p_prev);
 
     if increment >= 0 {
         let seq = cg_new_list();
@@ -876,7 +985,11 @@ recursive fn p_for_statement() -> i32 {
     if condition < 0 {
         condition = cg_alloc_pexpr(PExpr.Literal { lit: Lit.Bool { value: true } });
     }
-    body = cg_alloc_pstmt(PStmt.While { cond: condition, body: body });
+    body = cg_alloc_pstmt(PStmt.While {
+        cond: condition, body: body, end: end,
+        header_end: ptok(right_paren),
+        had_condition: had_condition, had_increment: had_increment,
+    });
 
     if initializer >= 0 {
         let seq = cg_new_list();
@@ -915,7 +1028,9 @@ recursive fn p_assignment() -> i32 {
                     return cg_alloc_pexpr(PExpr.Assign { name: v.name, value: value });
                 },
                 Get g => {
-                    return cg_alloc_pexpr(PExpr.Set { name: g.name, object: g.object, value: value });
+                    return cg_alloc_pexpr(PExpr.Set {
+                        name: g.name, object: g.object, value: value, line: p_prev.line,
+                    });
                 },
                 _ => {
                     p_error(equals, "Invalid assignment target.");
@@ -1114,87 +1229,133 @@ fn cg_parse_program(base: i64, length: i64) -> i32 {
 
 // --- Pass 1: check-core --------------------------------------------------
 
-recursive fn cg_check_expr(eid: i32) {
-    if cgen_had_error { return; }
+struct CheckCtx {
+    in_fun:    bool = false,
+    in_class:  bool = false,
+    has_super: bool = false,
+    in_init:   bool = false,
+}
+
+recursive fn cg_check_expr(eid: i32, ctx: CheckCtx) {
     match cg_p_exprs[eid] {
         Literal _ => {},
-        Assign a => { cg_check_expr(a.value); },
+        Assign a => { cg_check_expr(a.value, ctx); },
         Binary b => {
-            cg_check_expr(b.left);
-            cg_check_expr(b.right);
+            cg_check_expr(b.left, ctx);
+            cg_check_expr(b.right, ctx);
         },
         Call c => {
-            cg_check_expr(c.callee);
+            cg_check_expr(c.callee, ctx);
             var cell = cg_lists[c.args].head;
             while cell >= 0 {
-                cg_check_expr(cg_cells[cell].val);
-                if cgen_had_error { return; }
+                cg_check_expr(cg_cells[cell].val, ctx);
                 cell = cg_cells[cell].next;
             }
         },
-        Get g => { cgen_error(g.name.line, "unsupported 'properties'"); },
-        Grouping g => { cg_check_expr(g.expr); },
+        Get g => { cg_check_expr(g.object, ctx); },
+        Grouping g => { cg_check_expr(g.expr, ctx); },
         Logical l => {
-            cg_check_expr(l.left);
-            cg_check_expr(l.right);
+            cg_check_expr(l.left, ctx);
+            cg_check_expr(l.right, ctx);
         },
-        Set s => { cgen_error(s.name.line, "unsupported 'setters'"); },
-        Super s => { cgen_error(s.keyword.line, "unsupported 'super'"); },
-        This t => { cgen_error(t.keyword.line, "unsupported 'this'"); },
-        Unary u => { cg_check_expr(u.operand); },
+        Set s => {
+            cg_check_expr(s.object, ctx);
+            cg_check_expr(s.value, ctx);
+        },
+        Super s => {
+            if !ctx.in_class {
+                cgen_error_at(s.keyword, "Can't use 'super' outside of a class.");
+            } else if !ctx.has_super {
+                cgen_error_at(s.keyword, "Can't use 'super' in a class with no superclass.");
+            }
+        },
+        This t => {
+            if !ctx.in_class {
+                cgen_error_at(t.keyword, "Can't use 'this' outside of a class.");
+            }
+        },
+        Unary u => { cg_check_expr(u.operand, ctx); },
         Variable _ => {},
     }
 }
 
-recursive fn cg_check_stmt(sid: i32, in_fun: bool) {
-    if cgen_had_error { return; }
+recursive fn cg_check_stmt(sid: i32, ctx: CheckCtx) {
     match cg_p_stmts[sid] {
         Block b => {
             var cell = cg_lists[b.stmts].head;
             while cell >= 0 {
-                cg_check_stmt(cg_cells[cell].val, in_fun);
-                if cgen_had_error { return; }
+                cg_check_stmt(cg_cells[cell].val, ctx);
                 cell = cg_cells[cell].next;
             }
         },
-        Class c => { cgen_error(c.name.line, "unsupported 'classes'"); },
-        Expression e => { cg_check_expr(e.expr); },
+        Class c => {
+            if c.superclass >= 0 {
+                cg_check_expr(c.superclass, ctx);
+            }
+            let has_super = c.superclass >= 0;
+            var cell = cg_lists[c.methods].head;
+            while cell >= 0 {
+                let mid = cg_cells[cell].val;
+                match cg_p_stmts[mid] {
+                    Function mf => {
+                        let is_init = mf.name.len == 4 && cg_tok_text(mf.name) == "init";
+                        let mctx = CheckCtx {
+                            in_fun:    true,
+                            in_class:  true,
+                            has_super: has_super,
+                            in_init:   is_init,
+                        };
+                        var bcell = cg_lists[mf.body].head;
+                        while bcell >= 0 {
+                            cg_check_stmt(cg_cells[bcell].val, mctx);
+                            bcell = cg_cells[bcell].next;
+                        }
+                    },
+                    _ => {},
+                }
+                cell = cg_cells[cell].next;
+            }
+        },
+        Expression e => { cg_check_expr(e.expr, ctx); },
         Function f => {
+            let fctx = CheckCtx {
+                in_fun:    true,
+                in_class:  ctx.in_class,
+                has_super: ctx.has_super,
+                in_init:   false,
+            };
             var cell = cg_lists[f.body].head;
             while cell >= 0 {
-                cg_check_stmt(cg_cells[cell].val, true);
-                if cgen_had_error { return; }
+                cg_check_stmt(cg_cells[cell].val, fctx);
                 cell = cg_cells[cell].next;
             }
         },
         If i => {
-            cg_check_expr(i.cond);
-            if cgen_had_error { return; }
-            cg_check_stmt(i.then_branch, in_fun);
-            if cgen_had_error { return; }
+            cg_check_expr(i.cond, ctx);
+            cg_check_stmt(i.then_branch, ctx);
             if i.else_branch >= 0 {
-                cg_check_stmt(i.else_branch, in_fun);
+                cg_check_stmt(i.else_branch, ctx);
             }
         },
-        Print p => { cg_check_expr(p.expr); },
+        Print p => { cg_check_expr(p.expr, ctx); },
         Return r => {
-            if !in_fun {
+            if !ctx.in_fun {
                 cgen_error_at(r.keyword, "Can't return from top-level code.");
-                return;
+            } else if ctx.in_init && r.value >= 0 {
+                cgen_error_at(r.keyword, "Can't return a value from an initializer.");
             }
             if r.value >= 0 {
-                cg_check_expr(r.value);
+                cg_check_expr(r.value, ctx);
             }
         },
         Var v => {
             if v.init >= 0 {
-                cg_check_expr(v.init);
+                cg_check_expr(v.init, ctx);
             }
         },
         While w => {
-            cg_check_expr(w.cond);
-            if cgen_had_error { return; }
-            cg_check_stmt(w.body, in_fun);
+            cg_check_expr(w.cond, ctx);
+            cg_check_stmt(w.body, ctx);
         },
     }
 }
@@ -1245,7 +1406,14 @@ fn cg_scope_bind(sid: i32, tok: Tok) -> i32 {
         }
         c = cg_bindings[c].next;
     }
-    let uid = cg_new_uid(cg_scopes[sid].fid, tok, false);
+    let fid = cg_scopes[sid].fid;
+    if cg_local_counts[fid] >= 256 {
+        cgen_error_at(tok, "Too many local variables in function.");
+        return -1;
+    }
+    cg_local_counts[fid] += 1;
+    cg_scopes[sid].local_slots += 1;
+    let uid = cg_new_uid(fid, tok, false);
     cg_scope_add(sid, tok.start, tok.len, uid);
     return uid;
 }
@@ -1266,7 +1434,7 @@ fn cg_scope_reuse_or_bind(sid: i32, tok: Tok) -> i32 {
 fn cg_scope_lookup(sid: i32, tok: Tok) -> bool, i32, i32 {
     var s = sid;
     while s >= 0 {
-        var found_uid: i32 = -1;
+        var found_uid:  i32 = -1;
         var found_func: i32 = -1;
         var c = cg_scopes[s].head;
         while c >= 0 {
@@ -1295,6 +1463,67 @@ fn cg_scope_lookup(sid: i32, tok: Tok) -> bool, i32, i32 {
     return false, -1, -1;
 }
 
+fn cg_begin_function(parent_func: i32) -> i32 {
+    cgen_func_count += 1;
+    let fid = cgen_func_count;
+    cg_push_func_parent(parent_func);
+    cg_const_counts.push(0);
+    cg_local_counts.push(1);
+    cg_upval_lids.push(-1);
+    return fid;
+}
+
+fn cg_add_constant(fid: i32, tok: Tok) {
+    if cgen_had_error { return; }
+    if fid < 0 || fid >= cg_const_counts.len { return; }
+    if cg_const_counts[fid] >= 256 {
+        cgen_error_at(tok, "Too many constants in one chunk.");
+        return;
+    }
+    cg_const_counts[fid] += 1;
+}
+
+fn cg_upvals_of(fid: i32) -> i32 {
+    if cg_upval_lids[fid] < 0 {
+        cg_upval_lids[fid] = cg_new_list();
+    }
+    return cg_upval_lids[fid];
+}
+
+fn cg_upvalue_count(fid: i32) -> i32 {
+    if fid <= 0 || fid >= cg_upval_lids.len { return 0; }
+    let lid = cg_upval_lids[fid];
+    if lid < 0 { return 0; }
+    return cg_list_len(lid);
+}
+
+recursive fn cg_add_upvalue_chain(fid: i32, decl_func: i32, uid: i32, tok: Tok) {
+    if cgen_had_error || fid <= 0 || fid == decl_func { return; }
+    let parent = cg_func_parent[fid - 1];
+    cg_add_upvalue_chain(parent, decl_func, uid, tok);
+    if cgen_had_error { return; }
+    let uv = cg_upvals_of(fid);
+    var c = cg_lists[uv].head;
+    while c >= 0 {
+        if cg_cells[c].val == uid { return; }
+        c = cg_cells[c].next;
+    }
+    if cg_list_len(uv) >= 256 {
+        cgen_error_at(tok, "Too many closure variables in function.");
+        return;
+    }
+    cg_list_push(uv, uid);
+}
+
+fn cg_check_variable_reference(uid: i32, decl_func: i32, user_func: i32, tok: Tok) {
+    if cgen_had_error { return; }
+    if uid >= 0 && !cg_uid_is_global(uid) && decl_func != user_func {
+        cg_add_upvalue_chain(user_func, decl_func, uid, tok);
+    } else if uid < 0 || cg_uid_is_global(uid) {
+        cg_add_constant(user_func, tok);
+    }
+}
+
 fn cg_record_use(uid: i32, decl_func: i32, user_func: i32) {
     cg_push_use(uid, user_func);
     if uid > 0 && decl_func != user_func && !cg_uid_is_global(uid) {
@@ -1302,18 +1531,64 @@ fn cg_record_use(uid: i32, decl_func: i32, user_func: i32) {
     }
 }
 
+recursive fn cg_resolve_args(sid: i32, args_lid: i32) -> i32 {
+    let rargs = cg_new_list();
+    var cell = cg_lists[args_lid].head;
+    while cell >= 0 {
+        let a = cg_resolve_expr(sid, cg_cells[cell].val);
+        if cgen_had_error { return rargs; }
+        cg_list_push(rargs, a);
+        cell = cg_cells[cell].next;
+    }
+    return rargs;
+}
+
+fn cg_resolve_super_context(keyword: Tok) -> bool, i32, i32 {
+    if cgen_current_class < 0 {
+        cgen_error_at(keyword, "Can't use 'super' outside of a class.");
+        return false, -1, -1;
+    }
+    let c = cg_class_ctxs[cgen_current_class];
+    if !c.has_superclass {
+        cgen_error_at(keyword, "Can't use 'super' in a class with no superclass.");
+        return false, -1, -1;
+    }
+    return true, c.this_uid, c.super_uid;
+}
+
+fn cg_resolve_synthetic_use(sid: i32, uid: i32, tok: Tok) {
+    let decl_func = cg_uid_func(uid);
+    let user_func = cg_scopes[sid].fid;
+    cg_check_variable_reference(uid, decl_func, user_func, tok);
+    if cgen_had_error { return; }
+    cg_record_use(uid, decl_func, user_func);
+}
+
+fn cg_syn_ident(start: i64, len: i64, line: i32) -> Tok {
+    return Tok { kind: TK_IDENTIFIER, start: start, len: len, line: line };
+}
+
 recursive fn cg_resolve_expr(sid: i32, eid: i32) -> i32 {
     if cgen_had_error { return NO_ID; }
+    let user_func = cg_scopes[sid].fid;
     match cg_p_exprs[eid] {
         Literal l => {
+            match l.lit {
+                Num n => { cg_add_constant(user_func, n.tok); },
+                Str s => { cg_add_constant(user_func, s.tok); },
+                _ => {},
+            }
+            if cgen_had_error { return NO_ID; }
             return cg_alloc_rexpr(RExpr.Literal { lit: l.lit });
         },
         Assign a => {
             let found, uid, decl_func = cg_scope_lookup(sid, a.name);
+            cg_check_variable_reference(uid, decl_func, user_func, a.name);
+            if cgen_had_error { return NO_ID; }
             let value = cg_resolve_expr(sid, a.value);
             if cgen_had_error { return NO_ID; }
-            if found && uid >= 0 {
-                cg_record_use(uid, decl_func, cg_scopes[sid].fid);
+            if uid >= 0 {
+                cg_record_use(uid, decl_func, user_func);
             }
             let use_uid = if found { uid } else { NO_ID };
             return cg_alloc_rexpr(RExpr.Assign { name: a.name, uid: use_uid, value: value });
@@ -1326,21 +1601,58 @@ recursive fn cg_resolve_expr(sid: i32, eid: i32) -> i32 {
             return cg_alloc_rexpr(RExpr.Binary { op: b.op, left: l, right: r });
         },
         Call c => {
+            var handled = true;
+            var result = NO_ID;
+            match cg_p_exprs[c.callee] {
+                Get g => {
+                    let obj = cg_resolve_expr(sid, g.object);
+                    if cgen_had_error { return NO_ID; }
+                    cg_add_constant(user_func, g.name);
+                    if cgen_had_error { return NO_ID; }
+                    let rargs = cg_resolve_args(sid, c.args);
+                    if cgen_had_error { return NO_ID; }
+                    result = cg_alloc_rexpr(RExpr.Invoke {
+                        name:   g.name,
+                        paren:  c.paren,
+                        object: obj,
+                        args:   rargs,
+                    });
+                },
+                Super s => {
+                    let ok, this_uid, super_uid = cg_resolve_super_context(s.keyword);
+                    if !ok { return NO_ID; }
+                    cg_add_constant(user_func, s.method);
+                    if cgen_had_error { return NO_ID; }
+                    cg_resolve_synthetic_use(sid, this_uid, s.method);
+                    if cgen_had_error { return NO_ID; }
+                    let rargs = cg_resolve_args(sid, c.args);
+                    if cgen_had_error { return NO_ID; }
+                    cg_resolve_synthetic_use(sid, super_uid, s.method);
+                    if cgen_had_error { return NO_ID; }
+                    result = cg_alloc_rexpr(RExpr.SuperInvoke {
+                        keyword:   s.keyword,
+                        method:    s.method,
+                        paren:     c.paren,
+                        this_uid:  this_uid,
+                        super_uid: super_uid,
+                        args:      rargs,
+                    });
+                },
+                _ => { handled = false; },
+            }
+            if handled { return result; }
             let callee = cg_resolve_expr(sid, c.callee);
             if cgen_had_error { return NO_ID; }
-            let rargs = cg_new_list();
-            var cell = cg_lists[c.args].head;
-            while cell >= 0 {
-                let a = cg_resolve_expr(sid, cg_cells[cell].val);
-                if cgen_had_error { return NO_ID; }
-                cg_list_push(rargs, a);
-                cell = cg_cells[cell].next;
-            }
+            let rargs = cg_resolve_args(sid, c.args);
+            if cgen_had_error { return NO_ID; }
             return cg_alloc_rexpr(RExpr.Call { paren: c.paren, callee: callee, args: rargs });
         },
         Get g => {
-            cgen_error(g.name.line, "internal: unlowered get");
-            return NO_ID;
+            let obj = cg_resolve_expr(sid, g.object);
+            if cgen_had_error { return NO_ID; }
+            cg_add_constant(user_func, g.name);
+            if cgen_had_error { return NO_ID; }
+            return cg_alloc_rexpr(RExpr.Get { name: g.name, object: obj });
         },
         Grouping g => {
             let x = cg_resolve_expr(sid, g.expr);
@@ -1355,16 +1667,43 @@ recursive fn cg_resolve_expr(sid: i32, eid: i32) -> i32 {
             return cg_alloc_rexpr(RExpr.Logical { op: l.op, left: left, right: right });
         },
         Set s => {
-            cgen_error(s.name.line, "internal: unlowered set");
-            return NO_ID;
+            let obj = cg_resolve_expr(sid, s.object);
+            if cgen_had_error { return NO_ID; }
+            cg_add_constant(user_func, s.name);
+            if cgen_had_error { return NO_ID; }
+            let val = cg_resolve_expr(sid, s.value);
+            if cgen_had_error { return NO_ID; }
+            return cg_alloc_rexpr(RExpr.Set {
+                name: s.name, object: obj, value: val, line: s.line,
+            });
         },
         Super s => {
-            cgen_error(s.keyword.line, "internal: unlowered super");
-            return NO_ID;
+            let ok, this_uid, super_uid = cg_resolve_super_context(s.keyword);
+            if !ok { return NO_ID; }
+            cg_add_constant(user_func, s.method);
+            if cgen_had_error { return NO_ID; }
+            cg_resolve_synthetic_use(sid, this_uid, s.method);
+            if cgen_had_error { return NO_ID; }
+            cg_resolve_synthetic_use(sid, super_uid, s.method);
+            if cgen_had_error { return NO_ID; }
+            return cg_alloc_rexpr(RExpr.Super {
+                keyword:   s.keyword,
+                method:    s.method,
+                this_uid:  this_uid,
+                super_uid: super_uid,
+            });
         },
         This t => {
-            cgen_error(t.keyword.line, "internal: unlowered this");
-            return NO_ID;
+            if cgen_current_class < 0 {
+                cgen_error_at(t.keyword, "Can't use 'this' outside of a class.");
+                return NO_ID;
+            }
+            let uid = cg_class_ctxs[cgen_current_class].this_uid;
+            let decl_func = cg_uid_func(uid);
+            cg_check_variable_reference(uid, decl_func, user_func, t.keyword);
+            if cgen_had_error { return NO_ID; }
+            cg_record_use(uid, decl_func, user_func);
+            return cg_alloc_rexpr(RExpr.Var { name: t.keyword, uid: uid });
         },
         Unary u => {
             let x = cg_resolve_expr(sid, u.operand);
@@ -1373,8 +1712,10 @@ recursive fn cg_resolve_expr(sid: i32, eid: i32) -> i32 {
         },
         Variable v => {
             let found, uid, decl_func = cg_scope_lookup(sid, v.name);
-            if found && uid >= 0 {
-                cg_record_use(uid, decl_func, cg_scopes[sid].fid);
+            cg_check_variable_reference(uid, decl_func, user_func, v.name);
+            if cgen_had_error { return NO_ID; }
+            if uid >= 0 {
+                cg_record_use(uid, decl_func, user_func);
             }
             let use_uid = if found { uid } else { NO_ID };
             return cg_alloc_rexpr(RExpr.Var { name: v.name, uid: use_uid });
@@ -1415,22 +1756,343 @@ recursive fn cg_init_uses_uid(eid: i32, target: i32) -> bool {
             }
             return false;
         },
+        Get g => { return cg_init_uses_uid(g.object, target); },
+        Set s => {
+            if cg_init_uses_uid(s.object, target) { return true; }
+            return cg_init_uses_uid(s.value, target);
+        },
+        Invoke inv => {
+            if cg_init_uses_uid(inv.object, target) { return true; }
+            var cell = cg_lists[inv.args].head;
+            while cell >= 0 {
+                if cg_init_uses_uid(cg_cells[cell].val, target) { return true; }
+                cell = cg_cells[cell].next;
+            }
+            return false;
+        },
+        Super _ => { return false; },
+        SuperInvoke inv => {
+            var cell = cg_lists[inv.args].head;
+            while cell >= 0 {
+                if cg_init_uses_uid(cg_cells[cell].val, target) { return true; }
+                cell = cg_cells[cell].next;
+            }
+            return false;
+        },
     }
+}
+
+recursive fn cg_r_expr_bytecode_size(eid: i32) -> i64 {
+    match cg_r_exprs[eid] {
+        Literal l => {
+            match l.lit {
+                Num _ => { return 2; },
+                Str _ => { return 2; },
+                _ => { return 1; },
+            }
+        },
+        Var _ => { return 2; },
+        Assign a => { return 2 + cg_r_expr_bytecode_size(a.value); },
+        Binary b => {
+            var op_bytes: i64 = 1;
+            if b.op.kind == TK_BANG_EQUAL || b.op.kind == TK_GREATER_EQUAL ||
+               b.op.kind == TK_LESS_EQUAL {
+                op_bytes = 2;
+            }
+            return cg_r_expr_bytecode_size(b.left) + op_bytes +
+                cg_r_expr_bytecode_size(b.right);
+        },
+        Grouping g => { return cg_r_expr_bytecode_size(g.expr); },
+        Logical l => {
+            let op_bytes: i64 = if l.op.kind == TK_AND { 4 } else { 7 };
+            return cg_r_expr_bytecode_size(l.left) + op_bytes +
+                cg_r_expr_bytecode_size(l.right);
+        },
+        Unary u => { return 1 + cg_r_expr_bytecode_size(u.operand); },
+        Call c => {
+            return cg_r_expr_bytecode_size(c.callee) +
+                cg_r_expr_list_bytecode_size(c.args) + 2;
+        },
+        Get g => { return cg_r_expr_bytecode_size(g.object) + 2; },
+        Set s => {
+            return cg_r_expr_bytecode_size(s.object) +
+                cg_r_expr_bytecode_size(s.value) + 2;
+        },
+        Invoke inv => {
+            return cg_r_expr_bytecode_size(inv.object) +
+                cg_r_expr_list_bytecode_size(inv.args) + 3;
+        },
+        Super _ => { return 6; },
+        SuperInvoke inv => {
+            return cg_r_expr_list_bytecode_size(inv.args) + 7;
+        },
+    }
+}
+
+fn cg_r_expr_list_bytecode_size(lid: i32) -> i64 {
+    var n: i64 = 0;
+    var c = cg_lists[lid].head;
+    while c >= 0 {
+        n += cg_r_expr_bytecode_size(cg_cells[c].val);
+        c = cg_cells[c].next;
+    }
+    return n;
+}
+
+recursive fn cg_r_stmt_bytecode_size(stmt_id: i32) -> i64 {
+    match cg_r_stmts[stmt_id] {
+        Block b => {
+            var n: i64 = 0;
+            var c = cg_lists[b.stmts].head;
+            while c >= 0 {
+                n += cg_r_stmt_bytecode_size(cg_cells[c].val);
+                c = cg_cells[c].next;
+            }
+            c = cg_lists[b.stmts].head;
+            while c >= 0 {
+                let sid = cg_cells[c].val;
+                match cg_r_stmts[sid] {
+                    VarDecl v => {
+                        if !cg_uid_is_global(v.uid) { n += 1; }
+                    },
+                    FunDecl f => {
+                        if !cg_uid_is_global(f.uid) { n += 1; }
+                    },
+                    Class cl => {
+                        if !cg_uid_is_global(cl.uid) { n += 1; }
+                    },
+                    _ => {},
+                }
+                c = cg_cells[c].next;
+            }
+            return n;
+        },
+        Class cl => {
+            var n: i64 = 2;
+            if cg_uid_is_global(cl.uid) { n += 2; }
+            if cl.super_expr >= 0 {
+                n += cg_r_expr_bytecode_size(cl.super_expr);
+                n += 2;
+                n += 1;
+                n += 1;
+            }
+            n += 2;
+            var c = cg_lists[cl.methods].head;
+            while c >= 0 {
+                let m = cg_r_methods[cg_cells[c].val];
+                n += 4 + 2 * (cg_upvalue_count(m.func_id) as i64);
+                c = cg_cells[c].next;
+            }
+            n += 1;
+            return n;
+        },
+        Expression e => { return cg_r_expr_bytecode_size(e.expr) + 1; },
+        FunDecl f => {
+            var n: i64 = 2 + 2 * (cg_upvalue_count(f.fid) as i64);
+            if cg_uid_is_global(f.uid) { n += 2; }
+            return n;
+        },
+        If i => {
+            var n: i64 = cg_r_expr_bytecode_size(i.cond) + 8 +
+                cg_r_stmt_bytecode_size(i.then_branch);
+            if i.else_branch >= 0 {
+                n += cg_r_stmt_bytecode_size(i.else_branch);
+            }
+            return n;
+        },
+        Print p => { return cg_r_expr_bytecode_size(p.expr) + 1; },
+        Return r => {
+            if r.value < 0 { return 2; }
+            return cg_r_expr_bytecode_size(r.value) + 1;
+        },
+        VarDecl v => {
+            let n0: i64 = if v.init >= 0 { cg_r_expr_bytecode_size(v.init) } else { 1 };
+            var n = n0;
+            if cg_uid_is_global(v.uid) { n += 2; }
+            return n;
+        },
+        While w => {
+            return cg_r_expr_bytecode_size(w.cond) +
+                cg_r_stmt_bytecode_size(w.body) + 8;
+        },
+    }
+}
+
+fn cg_check_loop_limits(cond: i32, body: i32, end_tok: Tok, header_tok: Tok,
+                        had_condition: bool, had_increment: bool) -> bool {
+    let cond_block: i64 = if had_condition { cg_r_expr_bytecode_size(cond) + 4 } else { 0 };
+    let total: i64 = cg_r_stmt_bytecode_size(body);
+    var body_bytes: i64 = total;
+    var inc_bytes: i64 = 0;
+    if had_increment {
+        match cg_r_stmts[body] {
+            Block b => {
+                var c = cg_lists[b.stmts].head;
+                var last = -1;
+                while c >= 0 {
+                    last = c;
+                    c = cg_cells[c].next;
+                }
+                if last >= 0 {
+                    match cg_r_stmts[cg_cells[last].val] {
+                        Expression e => {
+                            inc_bytes = cg_r_expr_bytecode_size(e.expr);
+                            body_bytes = total - (inc_bytes + 1);
+                        },
+                        _ => {},
+                    }
+                }
+            },
+            _ => {},
+        }
+        if cond_block + inc_bytes + 7 > 65535 {
+            cgen_error_at(header_tok, "Loop body too large.");
+            return false;
+        }
+        if inc_bytes + 4 > 65535 {
+            cgen_error_at(header_tok, "Too much code to jump over.");
+            return false;
+        }
+        if inc_bytes + body_bytes + 7 > 65535 {
+            cgen_error_at(end_tok, "Loop body too large.");
+            return false;
+        }
+        if had_condition && inc_bytes + body_bytes + 11 > 65535 {
+            cgen_error_at(end_tok, "Too much code to jump over.");
+            return false;
+        }
+    } else if had_condition {
+        if cond_block + body_bytes + 3 > 65535 {
+            cgen_error_at(end_tok, "Loop body too large.");
+            return false;
+        }
+        if body_bytes + 4 > 65535 {
+            cgen_error_at(end_tok, "Too much code to jump over.");
+            return false;
+        }
+    } else if body_bytes + 3 > 65535 {
+        cgen_error_at(end_tok, "Loop body too large.");
+        return false;
+    }
+    return true;
 }
 
 recursive fn cg_resolve_stmt(sid: i32, stmt_id: i32) -> i32 {
     if cgen_had_error { return NO_ID; }
+    let scope_fid = cg_scopes[sid].fid;
     match cg_p_stmts[stmt_id] {
         Block b => {
-            let child = cg_new_scope(sid, cg_scopes[sid].fid);
+            let bsid = cg_new_scope(sid, scope_fid);
             let body = cg_new_list();
-            cg_resolve_list(child, b.stmts, body);
+            cg_resolve_list(bsid, b.stmts, body);
             if cgen_had_error { return NO_ID; }
+            if cg_scopes[bsid].local_slots > 0 {
+                cg_local_counts[cg_scopes[bsid].fid] -= cg_scopes[bsid].local_slots;
+            }
             return cg_alloc_rstmt(RStmt.Block { stmts: body });
         },
         Class c => {
-            cgen_error(c.name.line, "internal: unlowered class");
-            return NO_ID;
+            cg_add_constant(scope_fid, c.name);
+            if cgen_had_error { return NO_ID; }
+            let uid = cg_scope_reuse_or_bind(sid, c.name);
+            if cgen_had_error { return NO_ID; }
+            if uid == cgen_clock_uid { cgen_clock_declared = true; }
+            let is_global = cg_uid_is_global(uid);
+
+            var super_expr = NO_ID;
+            var super_tok = c.name;
+            var super_uid: i32 = 0;
+            let has_super = c.superclass >= 0;
+            if has_super {
+                match cg_p_exprs[c.superclass] {
+                    Variable v => { super_tok = v.name; },
+                    _ => { super_tok = c.name; },
+                }
+                super_expr = cg_resolve_expr(sid, c.superclass);
+                if cgen_had_error { return NO_ID; }
+                if cg_local_counts[scope_fid] >= 256 {
+                    cgen_error_at(super_tok, "Too many local variables in function.");
+                    return NO_ID;
+                }
+                cg_local_counts[scope_fid] += 1;
+                if is_global {
+                    cg_add_constant(scope_fid, c.name);
+                    if cgen_had_error { return NO_ID; }
+                }
+                super_uid = cg_new_uid(scope_fid,
+                    cg_syn_ident(syn_super_start, 5, super_tok.line), false);
+            }
+
+            if is_global {
+                cg_add_constant(scope_fid, c.name);
+                if cgen_had_error { return NO_ID; }
+            }
+
+            let methods_out = cg_new_list();
+            var mcell = cg_lists[c.methods].head;
+            while mcell >= 0 {
+                let mid = cg_cells[mcell].val;
+                match cg_p_stmts[mid] {
+                    Function mf => {
+                        cg_add_constant(scope_fid, mf.name);
+                        if cgen_had_error { return NO_ID; }
+                        let fid = cg_begin_function(scope_fid);
+                        let this_tok = cg_syn_ident(syn_this_start, 4, mf.name.line);
+                        let this_uid = cg_new_uid(fid, this_tok, false);
+                        let cctx = cg_alloc_class_ctx(ClassCtx {
+                            has_superclass: has_super,
+                            this_uid:       this_uid,
+                            super_uid:      super_uid,
+                            enclosing:      cgen_current_class,
+                        });
+                        let saved_class = cgen_current_class;
+                        cgen_current_class = cctx;
+                        let fscope = cg_new_scope(sid, fid);
+                        let rparams = cg_new_list();
+                        var pcell = cg_lists[mf.params].head;
+                        while pcell >= 0 {
+                            let ptok = cg_p_params[cg_cells[pcell].val];
+                            let puid = cg_scope_bind(fscope, ptok);
+                            if cgen_had_error {
+                                cgen_current_class = saved_class;
+                                return NO_ID;
+                            }
+                            let pid = cg_alloc_param(ptok, puid);
+                            cg_list_push(rparams, pid);
+                            pcell = cg_cells[pcell].next;
+                        }
+                        let rbody = cg_new_list();
+                        cg_resolve_list(fscope, mf.body, rbody);
+                        cgen_current_class = saved_class;
+                        if cgen_had_error { return NO_ID; }
+                        cg_add_constant(scope_fid, mf.name);
+                        if cgen_had_error { return NO_ID; }
+                        let is_init = mf.name.len == 4 && cg_tok_text(mf.name) == "init";
+                        let mid2 = cg_alloc_rmethod(RMethod {
+                            name:           mf.name,
+                            func_id:        fid,
+                            this_uid:       this_uid,
+                            is_initializer: is_init,
+                            params:         rparams,
+                            body:           rbody,
+                        });
+                        cg_list_push(methods_out, mid2);
+                    },
+                    _ => {},
+                }
+                mcell = cg_cells[mcell].next;
+            }
+            if has_super {
+                cg_local_counts[scope_fid] -= 1;
+            }
+            return cg_alloc_rstmt(RStmt.Class {
+                name:        c.name,
+                uid:         uid,
+                super_expr:  super_expr,
+                super_token: super_tok,
+                super_uid:   super_uid,
+                methods:     methods_out,
+            });
         },
         Expression e => {
             let x = cg_resolve_expr(sid, e.expr);
@@ -1440,9 +2102,11 @@ recursive fn cg_resolve_stmt(sid: i32, stmt_id: i32) -> i32 {
         Function f => {
             let uid = cg_scope_reuse_or_bind(sid, f.name);
             if cgen_had_error { return NO_ID; }
-            cgen_func_count += 1;
-            let fid = cgen_func_count;
-            cg_push_func_parent(cg_scopes[sid].fid);
+            if cg_uid_is_global(uid) {
+                cg_add_constant(scope_fid, f.name);
+                if cgen_had_error { return NO_ID; }
+            }
+            let fid = cg_begin_function(scope_fid);
             let fscope = cg_new_scope(sid, fid);
             let rparams = cg_new_list();
             var cell = cg_lists[f.params].head;
@@ -1457,12 +2121,14 @@ recursive fn cg_resolve_stmt(sid: i32, stmt_id: i32) -> i32 {
             let rbody = cg_new_list();
             cg_resolve_list(fscope, f.body, rbody);
             if cgen_had_error { return NO_ID; }
+            cg_add_constant(scope_fid, f.name);
+            if cgen_had_error { return NO_ID; }
             return cg_alloc_rstmt(RStmt.FunDecl {
-                name: f.name,
+                name:   f.name,
                 params: rparams,
-                body: rbody,
-                uid: uid,
-                fid: fid,
+                body:   rbody,
+                uid:    uid,
+                fid:    fid,
             });
         },
         If i => {
@@ -1476,7 +2142,7 @@ recursive fn cg_resolve_stmt(sid: i32, stmt_id: i32) -> i32 {
                 if cgen_had_error { return NO_ID; }
             }
             return cg_alloc_rstmt(RStmt.If {
-                cond: cond,
+                cond:        cond,
                 then_branch: then_b,
                 else_branch: else_b,
             });
@@ -1496,6 +2162,8 @@ recursive fn cg_resolve_stmt(sid: i32, stmt_id: i32) -> i32 {
         },
         Var v => {
             if cg_scopes[sid].script_direct {
+                cg_add_constant(scope_fid, v.name);
+                if cgen_had_error { return NO_ID; }
                 var init = NO_ID;
                 if v.init >= 0 {
                     init = cg_resolve_expr(sid, v.init);
@@ -1523,6 +2191,10 @@ recursive fn cg_resolve_stmt(sid: i32, stmt_id: i32) -> i32 {
             if cgen_had_error { return NO_ID; }
             let b = cg_resolve_branch(sid, w.body);
             if cgen_had_error { return NO_ID; }
+            if !cg_check_loop_limits(cond, b, w.end, w.header_end,
+                                     w.had_condition, w.had_increment) {
+                return NO_ID;
+            }
             let pre = cg_new_list();
             return cg_alloc_rstmt(RStmt.While { cond: cond, body: b, pre: pre });
         },
@@ -1541,21 +2213,32 @@ recursive fn cg_resolve_list(sid: i32, stmts_lid: i32, out_lid: i32) {
 }
 
 fn cg_check_program(root: i32) {
+    let ctx = CheckCtx { .. };
     var c = cg_lists[root].head;
     while c >= 0 {
-        cg_check_stmt(cg_cells[c].val, false);
-        if cgen_had_error { return; }
+        cg_check_stmt(cg_cells[c].val, ctx);
         c = cg_cells[c].next;
     }
 }
 
 fn cg_resolve_program(root: i32) -> i32 {
+    cgen_current_class = -1;
+    cgen_clock_declared = false;
+    cgen_func_count = 0;
+    cg_func_parent_count = 0;
+    cg_const_counts.clear();
+    cg_local_counts.clear();
+    cg_upval_lids.clear();
+    cg_const_counts.push(0);
+    cg_local_counts.push(1);
+    cg_upval_lids.push(-1);
+
     // Predefine clock as a script global.
     let clock_tok = Tok {
-        kind: TK_IDENTIFIER,
+        kind:  TK_IDENTIFIER,
         start: syn_clock_start,
-        len: 5,
-        line: 1,
+        len:   5,
+        line:  1,
     };
     cg_new_scope(-1, 0);
     let top: i32 = 0;
@@ -1570,10 +2253,19 @@ fn cg_resolve_program(root: i32) -> i32 {
     while c >= 0 {
         let stmt_id = cg_cells[c].val;
         match cg_p_stmts[stmt_id] {
-            Function f => { cg_scope_bind(top, f.name); },
-            Var v => { cg_scope_bind(top, v.name); },
+            Function f => {
+                if cg_scope_bind(top, f.name) == cgen_clock_uid {
+                    cgen_clock_declared = true;
+                }
+            },
+            Var v => {
+                if cg_scope_bind(top, v.name) == cgen_clock_uid {
+                    cgen_clock_declared = true;
+                }
+            },
             _ => {},
         }
+        if cgen_had_error { return NO_ID; }
         c = cg_cells[c].next;
     }
 
@@ -1598,6 +2290,38 @@ recursive fn cg_expr_has_effect(eid: i32) -> bool {
         Logical _ => { return true; },
         Unary u => { return cg_expr_has_effect(u.operand); },
         Call _ => { return true; },
+        Get _ => { return true; },
+        Set _ => { return true; },
+        Invoke _ => { return true; },
+        Super _ => { return true; },
+        SuperInvoke _ => { return true; },
+    }
+}
+
+recursive fn cg_expr_may_abort(eid: i32) -> bool {
+    match cg_r_exprs[eid] {
+        Literal _ => { return false; },
+        Var v => { return v.uid < 0 || cg_uid_is_global(v.uid); },
+        Assign _ => { return true; },
+        Binary b => {
+            if b.op.kind == TK_EQUAL_EQUAL || b.op.kind == TK_BANG_EQUAL {
+                if cg_expr_may_abort(b.left) { return true; }
+                return cg_expr_may_abort(b.right);
+            }
+            return true;
+        },
+        Grouping g => { return cg_expr_may_abort(g.expr); },
+        Logical _ => { return true; },
+        Unary u => {
+            if u.op.kind == TK_MINUS { return true; }
+            return cg_expr_may_abort(u.operand);
+        },
+        Call _ => { return true; },
+        Get _ => { return true; },
+        Set _ => { return true; },
+        Invoke _ => { return true; },
+        Super _ => { return true; },
+        SuperInvoke _ => { return true; },
     }
 }
 
@@ -1632,9 +2356,9 @@ recursive fn cg_lower_expr(eid: i32, pre: i32) -> i32 {
             let rpre = cg_new_list();
             let r = cg_lower_expr(b.right, rpre);
             if cgen_had_error { return NO_ID; }
-            if !l_spilled && (cg_list_len(rpre) > 0 || cg_expr_has_effect(r)) {
-                // Right has side effects or pre-statements: capture the
-                // left value before those statements run.
+            if !l_spilled &&
+               (cg_list_len(rpre) > 0 || cg_expr_has_effect(r) ||
+                cg_expr_may_abort(r)) {
                 le = cg_spill_to_tmp(pre, l, op_tok.line);
             }
             cg_list_append_all(pre, rpre);
@@ -1671,7 +2395,7 @@ recursive fn cg_lower_expr(eid: i32, pre: i32) -> i32 {
             cg_list_push(then_body, assign_stmt);
             let then_block = cg_alloc_rstmt(RStmt.Block { stmts: then_body });
             let if_stmt = cg_alloc_rstmt(RStmt.If {
-                cond: test,
+                cond:        test,
                 then_branch: then_block,
                 else_branch: NO_ID,
             });
@@ -1711,7 +2435,9 @@ recursive fn cg_lower_expr(eid: i32, pre: i32) -> i32 {
                 var lc = cg_cells[ecell].next;
                 var lpc = cg_cells[pcell].next;
                 while lc >= 0 {
-                    if cg_list_len(cg_cells[lpc].val) > 0 || cg_expr_has_effect(cg_cells[lc].val) {
+                    if cg_list_len(cg_cells[lpc].val) > 0 ||
+                       cg_expr_has_effect(cg_cells[lc].val) ||
+                       cg_expr_may_abort(cg_cells[lc].val) {
                         later = true;
                         break;
                     }
@@ -1735,6 +2461,131 @@ recursive fn cg_lower_expr(eid: i32, pre: i32) -> i32 {
             }
             return cg_alloc_rexpr(RExpr.Call { paren: paren_tok, callee: ce, args: rargs });
         },
+        Get g => {
+            let o = cg_lower_expr(g.object, pre);
+            if cgen_had_error { return NO_ID; }
+            return cg_alloc_rexpr(RExpr.Get { name: g.name, object: o });
+        },
+        Set s => {
+            let o = cg_lower_expr(s.object, pre);
+            if cgen_had_error { return NO_ID; }
+            let obj_expr = cg_spill_to_tmp(pre, o, s.name.line);
+            let vpre = cg_new_list();
+            let v = cg_lower_expr(s.value, vpre);
+            if cgen_had_error { return NO_ID; }
+            cg_list_append_all(pre, vpre);
+            return cg_alloc_rexpr(RExpr.Set {
+                name: s.name, object: obj_expr, value: v, line: s.line,
+            });
+        },
+        Invoke inv => {
+            let paren_tok = inv.paren;
+            let pres_lid = cg_new_list();
+            let exprs_lid = cg_new_list();
+            let rpre = cg_new_list();
+            let recv = cg_lower_expr(inv.object, rpre);
+            if cgen_had_error { return NO_ID; }
+            cg_list_push(pres_lid, rpre);
+            cg_list_push(exprs_lid, recv);
+            var cell = cg_lists[inv.args].head;
+            while cell >= 0 {
+                let apre = cg_new_list();
+                let a = cg_lower_expr(cg_cells[cell].val, apre);
+                if cgen_had_error { return NO_ID; }
+                cg_list_push(pres_lid, apre);
+                cg_list_push(exprs_lid, a);
+                cell = cg_cells[cell].next;
+            }
+            let merged = cg_new_list();
+            var pcell = cg_lists[pres_lid].head;
+            var ecell = cg_lists[exprs_lid].head;
+            while ecell >= 0 {
+                cg_list_append_all(pre, cg_cells[pcell].val);
+                var ne = cg_cells[ecell].val;
+                var later = false;
+                var lc = cg_cells[ecell].next;
+                var lpc = cg_cells[pcell].next;
+                while lc >= 0 {
+                    if cg_list_len(cg_cells[lpc].val) > 0 ||
+                       cg_expr_has_effect(cg_cells[lc].val) ||
+                       cg_expr_may_abort(cg_cells[lc].val) {
+                        later = true;
+                        break;
+                    }
+                    lc = cg_cells[lc].next;
+                    lpc = cg_cells[lpc].next;
+                }
+                if cg_expr_has_effect(ne) || later {
+                    ne = cg_spill_to_tmp(pre, ne, paren_tok.line);
+                }
+                cg_list_push(merged, ne);
+                pcell = cg_cells[pcell].next;
+                ecell = cg_cells[ecell].next;
+            }
+            let mid = cg_lists[merged].head;
+            let receiver = cg_cells[mid].val;
+            let rargs = cg_new_list();
+            var acell = cg_cells[mid].next;
+            while acell >= 0 {
+                cg_list_push(rargs, cg_cells[acell].val);
+                acell = cg_cells[acell].next;
+            }
+            return cg_alloc_rexpr(RExpr.Invoke {
+                name:   inv.name,
+                paren:  paren_tok,
+                object: receiver,
+                args:   rargs,
+            });
+        },
+        Super _ => { return eid; },
+        SuperInvoke inv => {
+            let paren_tok = inv.paren;
+            let pres_lid = cg_new_list();
+            let exprs_lid = cg_new_list();
+            var cell = cg_lists[inv.args].head;
+            while cell >= 0 {
+                let apre = cg_new_list();
+                let a = cg_lower_expr(cg_cells[cell].val, apre);
+                if cgen_had_error { return NO_ID; }
+                cg_list_push(pres_lid, apre);
+                cg_list_push(exprs_lid, a);
+                cell = cg_cells[cell].next;
+            }
+            let rargs = cg_new_list();
+            var pcell = cg_lists[pres_lid].head;
+            var ecell = cg_lists[exprs_lid].head;
+            while ecell >= 0 {
+                cg_list_append_all(pre, cg_cells[pcell].val);
+                var ne = cg_cells[ecell].val;
+                var later = false;
+                var lc = cg_cells[ecell].next;
+                var lpc = cg_cells[pcell].next;
+                while lc >= 0 {
+                    if cg_list_len(cg_cells[lpc].val) > 0 ||
+                       cg_expr_has_effect(cg_cells[lc].val) ||
+                       cg_expr_may_abort(cg_cells[lc].val) {
+                        later = true;
+                        break;
+                    }
+                    lc = cg_cells[lc].next;
+                    lpc = cg_cells[lpc].next;
+                }
+                if cg_expr_has_effect(ne) || later {
+                    ne = cg_spill_to_tmp(pre, ne, paren_tok.line);
+                }
+                cg_list_push(rargs, ne);
+                pcell = cg_cells[pcell].next;
+                ecell = cg_cells[ecell].next;
+            }
+            return cg_alloc_rexpr(RExpr.SuperInvoke {
+                keyword:   inv.keyword,
+                method:    inv.method,
+                paren:     paren_tok,
+                this_uid:  inv.this_uid,
+                super_uid: inv.super_uid,
+                args:      rargs,
+            });
+        },
     }
 }
 
@@ -1756,6 +2607,41 @@ recursive fn cg_lower_stmt(stmt_id: i32, out: i32) {
             if cgen_had_error { return; }
             cg_list_push(out, cg_alloc_rstmt(RStmt.Block { stmts: body }));
         },
+        Class c => {
+            var lowered_super = NO_ID;
+            if c.super_expr >= 0 {
+                let spre = cg_new_list();
+                lowered_super = cg_lower_expr(c.super_expr, spre);
+                if cgen_had_error { return; }
+                cg_list_append_all(out, spre);
+            }
+            let new_methods = cg_new_list();
+            var mcell = cg_lists[c.methods].head;
+            while mcell >= 0 {
+                let m = cg_r_methods[cg_cells[mcell].val];
+                let mbody = cg_new_list();
+                cg_lower_body(m.body, mbody);
+                if cgen_had_error { return; }
+                let nm = cg_alloc_rmethod(RMethod {
+                    name:           m.name,
+                    func_id:        m.func_id,
+                    this_uid:       m.this_uid,
+                    is_initializer: m.is_initializer,
+                    params:         m.params,
+                    body:           mbody,
+                });
+                cg_list_push(new_methods, nm);
+                mcell = cg_cells[mcell].next;
+            }
+            cg_list_push(out, cg_alloc_rstmt(RStmt.Class {
+                name:        c.name,
+                uid:         c.uid,
+                super_expr:  lowered_super,
+                super_token: c.super_token,
+                super_uid:   c.super_uid,
+                methods:     new_methods,
+            }));
+        },
         Expression e => {
             let pre = cg_new_list();
             let x = cg_lower_expr(e.expr, pre);
@@ -1768,11 +2654,11 @@ recursive fn cg_lower_stmt(stmt_id: i32, out: i32) {
             cg_lower_body(f.body, rbody);
             if cgen_had_error { return; }
             cg_list_push(out, cg_alloc_rstmt(RStmt.FunDecl {
-                name: f.name,
+                name:   f.name,
                 params: f.params,
-                body: rbody,
-                uid: f.uid,
-                fid: f.fid,
+                body:   rbody,
+                uid:    f.uid,
+                fid:    f.fid,
             }));
         },
         If i => {
@@ -1792,7 +2678,7 @@ recursive fn cg_lower_stmt(stmt_id: i32, out: i32) {
             cg_list_append_all(out, cpre);
             let then_block = cg_alloc_rstmt(RStmt.Block { stmts: tb });
             cg_list_push(out, cg_alloc_rstmt(RStmt.If {
-                cond: cond,
+                cond:        cond,
                 then_branch: then_block,
                 else_branch: else_b,
             }));
@@ -1837,7 +2723,7 @@ recursive fn cg_lower_stmt(stmt_id: i32, out: i32) {
             cg_list_push(out, cg_alloc_rstmt(RStmt.While {
                 cond: cond,
                 body: body_block,
-                pre: cpre,
+                pre:  cpre,
             }));
         },
     }
@@ -1852,7 +2738,7 @@ fn cg_lower_program(resolved: i32) -> i32 {
 // emit-c pass: streams C text into cgen_out from the lowered IR.
 
 var cg_env_lists: i32[>..] = [];
-var cg_env_count: i32 = 0;
+var cg_env_count: i32      = 0;
 
 fn cg_release_file() {
     cg_env_lists.clear();
@@ -1994,7 +2880,6 @@ fn cg_emit_literal(lit: Lit) {
             out_str("NUMBER_VAL(");
             let text = cg_tok_text(n.tok);
             out_str(text);
-            // Ensure the literal is decimal floating-point, not a C octal int.
             var has_dot = false;
             var i: i64 = 0;
             while i < text.len {
@@ -2058,6 +2943,11 @@ fn cg_emit_var_read(tok: Tok, uid: i32) {
     out_str("(*self->upvalues[");
     out_int(k);
     out_str("])");
+}
+
+fn cg_emit_uid_read(uid: i32) {
+    let tok = cg_uid_tok(uid);
+    cg_emit_var_read(tok, uid);
 }
 
 fn cg_emit_cell_ptr(uid: i32) {
@@ -2248,6 +3138,103 @@ recursive fn cg_emit_expr(eid: i32) {
                 out_str(")");
             }
         },
+        Get g => {
+            out_str("lox_get_property(");
+            cg_emit_expr(g.object);
+            out_str(", ");
+            cg_emit_cstring_tok(g.name);
+            out_str(", ");
+            out_int(g.name.len as i32);
+            out_str(", ");
+            out_int(g.name.line);
+            out_str(")");
+        },
+        Set s => {
+            out_str("lox_set_property(");
+            cg_emit_expr(s.object);
+            out_str(", ");
+            cg_emit_cstring_tok(s.name);
+            out_str(", ");
+            out_int(s.name.len as i32);
+            out_str(", ");
+            cg_emit_expr(s.value);
+            out_str(", ");
+            out_int(s.line);
+            out_str(")");
+        },
+        Invoke inv => {
+            let nargs = cg_list_len(inv.args);
+            out_str("lox_invoke(");
+            cg_emit_expr(inv.object);
+            out_str(", ");
+            cg_emit_cstring_tok(inv.name);
+            out_str(", ");
+            out_int(inv.name.len as i32);
+            out_str(", ");
+            if nargs == 0 {
+                out_str("(Value*)0, 0, ");
+            } else {
+                out_str("(Value[]){");
+                var first = true;
+                var cell = cg_lists[inv.args].head;
+                while cell >= 0 {
+                    if !first { out_str(", "); }
+                    first = false;
+                    cg_emit_expr(cg_cells[cell].val);
+                    if cgen_had_error { return; }
+                    cell = cg_cells[cell].next;
+                }
+                out_str("}, ");
+                out_int(nargs);
+                out_str(", ");
+            }
+            out_int(inv.paren.line);
+            out_str(")");
+        },
+        Super s => {
+            out_str("lox_super_get(");
+            cg_emit_uid_read(s.this_uid);
+            out_str(", ");
+            cg_emit_uid_read(s.super_uid);
+            out_str(", ");
+            cg_emit_cstring_tok(s.method);
+            out_str(", ");
+            out_int(s.method.len as i32);
+            out_str(", ");
+            out_int(s.method.line);
+            out_str(")");
+        },
+        SuperInvoke inv => {
+            let nargs = cg_list_len(inv.args);
+            out_str("lox_super_invoke(");
+            cg_emit_uid_read(inv.this_uid);
+            out_str(", ");
+            cg_emit_uid_read(inv.super_uid);
+            out_str(", ");
+            cg_emit_cstring_tok(inv.method);
+            out_str(", ");
+            out_int(inv.method.len as i32);
+            out_str(", ");
+            if nargs == 0 {
+                out_str("(Value*)0, 0, ");
+            } else {
+                out_str("(Value[]){");
+                var first = true;
+                var cell = cg_lists[inv.args].head;
+                while cell >= 0 {
+                    if !first { out_str(", "); }
+                    first = false;
+                    cg_emit_expr(cg_cells[cell].val);
+                    if cgen_had_error { return; }
+                    cell = cg_cells[cell].next;
+                }
+                out_str("}, ");
+                out_int(nargs);
+                out_str(", ");
+            }
+            out_int(inv.paren.line);
+            out_str(")");
+        },
     }
 }
 
@@ -2284,6 +3271,10 @@ recursive fn cg_emit_fun_decl(name_tok: Tok, uid: i32, fid: i32, params_lid: i32
         out_str("LoxCell* ");
         cg_emit_name(name_tok, uid);
         out_str(" = lox_newcell(NIL_VAL);\n");
+        out_indent(depth);
+        out_str("(void)");
+        cg_emit_name(name_tok, uid);
+        out_str(";\n");
         out_indent(depth);
     }
     out_str("ObjCFun* _lox_cf_");
@@ -2332,7 +3323,141 @@ recursive fn cg_emit_fun_decl(name_tok: Tok, uid: i32, fid: i32, params_lid: i32
         cg_emit_name(name_tok, uid);
         out_str(" = OBJ_VAL(_lox_cf_");
         out_int(fid);
+        out_str(");\n");
+        out_indent(depth);
+        out_str("(void)");
+        cg_emit_name(name_tok, uid);
+        out_str(";");
+    }
+}
+
+fn cg_emit_class(name: Tok, uid: i32, super_expr: i32, super_tok: Tok,
+                 super_uid: i32, methods: i32, depth: i32) {
+    let is_global = cg_uid_is_global(uid);
+    let boxed = cg_uid_is_boxed(uid);
+
+    out_indent(depth);
+    if is_global {
+        cg_emit_name(name, uid);
+        out_str(" = lox_class(");
+        cg_emit_cstring_tok(name);
+        out_str(", ");
+        out_int(name.len as i32);
+        out_str(");\n");
+        out_indent(depth);
+        cg_emit_dname(name, uid);
+        out_str(" = true;");
+    } else if boxed {
+        out_str("LoxCell* ");
+        cg_emit_name(name, uid);
+        out_str(" = lox_newcell(lox_class(");
+        cg_emit_cstring_tok(name);
+        out_str(", ");
+        out_int(name.len as i32);
+        out_str("));\n");
+        out_indent(depth);
+        out_str("(void)");
+        cg_emit_name(name, uid);
+        out_str(";");
+    } else {
+        out_str("Value ");
+        cg_emit_name(name, uid);
+        out_str(" = lox_class(");
+        cg_emit_cstring_tok(name);
+        out_str(", ");
+        out_int(name.len as i32);
+        out_str(");\n");
+        out_indent(depth);
+        out_str("(void)");
+        cg_emit_name(name, uid);
+        out_str(";");
+    }
+
+    if super_expr >= 0 {
+        out_str("\n");
+        out_indent(depth);
+        out_str("Value _lox_sv_");
+        out_int(super_uid);
+        out_str(" = ");
+        cg_emit_expr(super_expr);
+        if cgen_had_error { return; }
+        out_str(";\n");
+        out_indent(depth);
+        out_str("(void)_lox_sv_");
+        out_int(super_uid);
+        out_str(";\n");
+        out_indent(depth);
+        out_str("lox_inherit(");
+        cg_emit_var_read(name, uid);
+        out_str(", _lox_sv_");
+        out_int(super_uid);
+        out_str(", ");
+        out_int(super_tok.line);
         out_str(");");
+
+        if cg_uid_is_boxed(super_uid) {
+            let stok = cg_uid_tok(super_uid);
+            out_str("\n");
+            out_indent(depth);
+            out_str("LoxCell* ");
+            cg_emit_name(stok, super_uid);
+            out_str(" = lox_newcell(_lox_sv_");
+            out_int(super_uid);
+            out_str(");\n");
+            out_indent(depth);
+            out_str("(void)");
+            cg_emit_name(stok, super_uid);
+            out_str(";");
+        }
+    }
+
+    var mcell = cg_lists[methods].head;
+    while mcell >= 0 {
+        let m = cg_r_methods[cg_cells[mcell].val];
+        let fid = m.func_id;
+        let nup = cg_env_count_of(fid);
+        out_str("\n");
+        out_indent(depth);
+        out_str("ObjCFun* _lox_cf_");
+        out_int(fid);
+        out_str(" = newCFun(");
+        cg_emit_cstring_tok(m.name);
+        out_str(", ");
+        out_int(m.name.len as i32);
+        out_str(", ");
+        out_int(cg_list_len(m.params));
+        out_str(", lox_fn_");
+        out_int(fid);
+        out_str(", ");
+        out_int(nup);
+        out_str(");");
+        var k: i32 = 0;
+        while k < nup {
+            let cap = cg_env_uid_at(fid, k);
+            out_str("\n");
+            out_indent(depth);
+            out_str("_lox_cf_");
+            out_int(fid);
+            out_str("->upvalues[");
+            out_int(k);
+            out_str("] = ");
+            cg_emit_cell_ptr(cap);
+            if cgen_had_error { return; }
+            out_str(";");
+            k += 1;
+        }
+        out_str("\n");
+        out_indent(depth);
+        out_str("lox_method(");
+        cg_emit_var_read(name, uid);
+        out_str(", ");
+        cg_emit_cstring_tok(m.name);
+        out_str(", ");
+        out_int(m.name.len as i32);
+        out_str(", OBJ_VAL(_lox_cf_");
+        out_int(fid);
+        out_str("));");
+        mcell = cg_cells[mcell].next;
     }
 }
 
@@ -2341,22 +3466,18 @@ recursive fn cg_emit_stmt(stmt_id: i32, depth: i32) {
     match cg_r_stmts[stmt_id] {
         Block b => {
             out_indent(depth);
-            out_str("{\n");
-            var cell = cg_lists[b.stmts].head;
-            while cell >= 0 {
-                cg_emit_stmt(cg_cells[cell].val, depth + 1);
-                if cgen_had_error { return; }
-                out_str("\n");
-                cell = cg_cells[cell].next;
-            }
-            out_indent(depth);
-            out_str("}");
+            cg_emit_block_body(b.stmts, depth);
+        },
+        Class c => {
+            cg_emit_class(c.name, c.uid, c.super_expr, c.super_token, c.super_uid,
+                          c.methods, depth);
         },
         Expression e => {
             out_indent(depth);
+            out_str("(void)(");
             cg_emit_expr(e.expr);
             if cgen_had_error { return; }
-            out_str(";");
+            out_str(");");
         },
         FunDecl f => {
             cg_emit_fun_decl(f.name, f.uid, f.fid, f.params, depth);
@@ -2387,6 +3508,8 @@ recursive fn cg_emit_stmt(stmt_id: i32, depth: i32) {
             if r.value >= 0 {
                 cg_emit_expr(r.value);
                 if cgen_had_error { return; }
+            } else if cgen_emit_initializer {
+                out_str("receiver");
             } else {
                 out_str("NIL_VAL");
             }
@@ -2422,7 +3545,11 @@ recursive fn cg_emit_stmt(stmt_id: i32, depth: i32) {
                 } else {
                     out_str("NIL_VAL");
                 }
-                out_str(");");
+                out_str(");\n");
+                out_indent(depth);
+                out_str("(void)");
+                cg_emit_name(tok, uid);
+                out_str(";");
             } else {
                 out_str("Value ");
                 cg_emit_name(tok, uid);
@@ -2433,6 +3560,10 @@ recursive fn cg_emit_stmt(stmt_id: i32, depth: i32) {
                 } else {
                     out_str("NIL_VAL");
                 }
+                out_str(";\n");
+                out_indent(depth);
+                out_str("(void)");
+                cg_emit_name(tok, uid);
                 out_str(";");
             }
         },
@@ -2466,8 +3597,33 @@ recursive fn cg_emit_stmt(stmt_id: i32, depth: i32) {
 recursive fn cg_collect_funs_stmt(stmt_id: i32, out_lid: i32) {
     match cg_r_stmts[stmt_id] {
         Block b => { cg_collect_funs_list(b.stmts, out_lid); },
+        Class c => {
+            var mcell = cg_lists[c.methods].head;
+            while mcell >= 0 {
+                let m = cg_r_methods[cg_cells[mcell].val];
+                let fd = cg_alloc_fun_desc(FunDesc {
+                    name:           m.name,
+                    func_id:        m.func_id,
+                    this_uid:       m.this_uid,
+                    is_initializer: m.is_initializer,
+                    params:         m.params,
+                    body:           m.body,
+                });
+                cg_list_push(out_lid, fd);
+                cg_collect_funs_list(m.body, out_lid);
+                mcell = cg_cells[mcell].next;
+            }
+        },
         FunDecl f => {
-            cg_list_push(out_lid, stmt_id);
+            let fd = cg_alloc_fun_desc(FunDesc {
+                name:           f.name,
+                func_id:        f.fid,
+                this_uid:       0,
+                is_initializer: false,
+                params:         f.params,
+                body:           f.body,
+            });
+            cg_list_push(out_lid, fd);
             cg_collect_funs_list(f.body, out_lid);
         },
         If i => {
@@ -2492,67 +3648,91 @@ recursive fn cg_collect_funs_list(lid: i32, out_lid: i32) {
     }
 }
 
-fn cg_emit_function(stmt_id: i32) {
-    match cg_r_stmts[stmt_id] {
-        FunDecl f => {
-            let uid = f.uid;
-            let fid = f.fid;
-            let params_lid = f.params;
-            let body_lid = f.body;
-            let arity = cg_list_len(params_lid);
+fn cg_emit_function(fun_id: i32) {
+    let f = cg_fun_descs[fun_id];
+    let fid = f.func_id;
+    let arity = cg_list_len(f.params);
 
-            out_str("static Value lox_fn_");
-            out_int(fid);
-            out_str("(ObjCFun* self, Value* args, int argCount, int callLine) {\n");
-            out_str("  (void)self;\n  (void)args;\n");
-            out_str("  if (argCount != ");
-            out_int(arity);
-            out_str(") lox_arity(callLine, ");
-            out_int(arity);
-            out_str(", argCount);\n");
+    out_str("static Value lox_fn_");
+    out_int(fid);
+    out_str("(ObjCFun* self, Value receiver, Value* args, int argCount, int callLine) {\n");
+    out_str("  if (argCount != ");
+    out_int(arity);
+    out_str(") lox_arity(callLine, ");
+    out_int(arity);
+    out_str(", argCount);\n");
+    out_str("  (void)self; (void)receiver; (void)args;\n");
 
-            var idx: i32 = 0;
-            var c = cg_lists[params_lid].head;
-            while c >= 0 {
-                let p = cg_params[cg_cells[c].val];
-                if cg_uid_is_boxed(p.uid) {
-                    out_str("  LoxCell* ");
-                    cg_emit_name(p.tok, p.uid);
-                    out_str(" = lox_newcell(args[");
-                    out_int(idx);
-                    out_str("]);\n");
-                } else {
-                    out_str("  Value ");
-                    cg_emit_name(p.tok, p.uid);
-                    out_str(" = args[");
-                    out_int(idx);
-                    out_str("];\n");
-                }
-                idx += 1;
-                c = cg_cells[c].next;
-            }
-            cgen_emit_func = fid;
-            c = cg_lists[body_lid].head;
-            while c >= 0 {
-                cg_emit_stmt(cg_cells[c].val, 1);
-                if cgen_had_error { return; }
-                out_str("\n");
-                c = cg_cells[c].next;
-            }
-            cgen_emit_func = 0;
-            out_str("  return NIL_VAL;\n}\n");
-        },
-        _ => {},
+    var idx: i32 = 0;
+    var c = cg_lists[f.params].head;
+    while c >= 0 {
+        let p = cg_params[cg_cells[c].val];
+        if cg_uid_is_boxed(p.uid) {
+            out_str("  LoxCell* ");
+            cg_emit_name(p.tok, p.uid);
+            out_str(" = lox_newcell(args[");
+            out_int(idx);
+            out_str("]);\n");
+        } else {
+            out_str("  Value ");
+            cg_emit_name(p.tok, p.uid);
+            out_str(" = args[");
+            out_int(idx);
+            out_str("];\n");
+        }
+        out_str("  (void)");
+        cg_emit_name(p.tok, p.uid);
+        out_str(";\n");
+        if cgen_had_error { return; }
+        idx += 1;
+        c = cg_cells[c].next;
+    }
+    if f.this_uid != 0 {
+        let tok = cg_uid_tok(f.this_uid);
+        if cg_uid_is_boxed(f.this_uid) {
+            out_str("  LoxCell* ");
+            cg_emit_name(tok, f.this_uid);
+            out_str(" = lox_newcell(receiver);\n");
+        } else {
+            out_str("  Value ");
+            cg_emit_name(tok, f.this_uid);
+            out_str(" = receiver;\n");
+        }
+        out_str("  (void)");
+        cg_emit_name(tok, f.this_uid);
+        out_str(";\n");
+    }
+
+    cgen_emit_func = fid;
+    cgen_emit_initializer = f.is_initializer;
+    c = cg_lists[f.body].head;
+    while c >= 0 {
+        cg_emit_stmt(cg_cells[c].val, 1);
+        if cgen_had_error { return; }
+        out_str("\n");
+        c = cg_cells[c].next;
+    }
+    cgen_emit_initializer = false;
+    cgen_emit_func = 0;
+    if f.is_initializer {
+        out_str("  return receiver;\n}\n");
+    } else {
+        out_str("  return NIL_VAL;\n}\n");
     }
 }
 
-fn cg_clock_used() -> bool {
+fn cg_clock_referenced() -> bool {
     var i: i64 = 0;
     while i < cg_use_count {
         if cg_uses[i].uid == cgen_clock_uid { return true; }
         i += 1;
     }
     return false;
+}
+
+fn cg_clock_used() -> bool {
+    if cgen_clock_declared { return true; }
+    return cg_clock_referenced();
 }
 
 fn cg_emit_program(flat: i32) -> bool {
@@ -2563,7 +3743,6 @@ fn cg_emit_program(flat: i32) -> bool {
     out_str("#include \"loxrt.h\"\n");
     out_str("\n");
 
-    // Script globals (script-direct uids with declarations).
     var uid: i32 = 1;
     while uid <= uid_count {
         if cg_uid_is_global(uid) {
@@ -2586,14 +3765,10 @@ fn cg_emit_program(flat: i32) -> bool {
 
     var c = cg_lists[funs].head;
     while c >= 0 {
-        match cg_r_stmts[cg_cells[c].val] {
-            FunDecl f => {
-                out_str("static Value lox_fn_");
-                out_int(f.fid);
-                out_str("(ObjCFun* self, Value* args, int argCount, int callLine);\n");
-            },
-            _ => {},
-        }
+        let f = cg_fun_descs[cg_cells[c].val];
+        out_str("static Value lox_fn_");
+        out_int(f.func_id);
+        out_str("(ObjCFun* self, Value receiver, Value* args, int argCount, int callLine);\n");
         c = cg_cells[c].next;
     }
     out_str("\n");
@@ -2608,7 +3783,7 @@ fn cg_emit_program(flat: i32) -> bool {
 
     cgen_emit_func = 0;
     out_str("int main(void) {\n  lox_init();\n");
-    if cg_clock_used() {
+    if cg_clock_referenced() {
         let tok = cg_uid_tok(cgen_clock_uid);
         out_str("  ");
         cg_emit_name(tok, cgen_clock_uid);

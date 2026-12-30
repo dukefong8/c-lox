@@ -8,6 +8,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 LOX = ROOT / "goose" / "lox"
+C_EMITTER = ROOT / "main"
 MODERN_C_INCLUDE = ROOT.parent / "ModernC" / "include"
 RUNTIME_SRCS = [
     "loxrt.c",
@@ -61,18 +62,54 @@ def compile_emitted(gen_c, out_bin):
         raise AssertionError(f"linking runtime failed for {gen_c}:\n{cp.stdout}\n{cp.stderr}")
 
 
+def emit_run(tmp, name, label, emitter, src):
+    edir = tmp / f"{name}_{label}"
+    edir.mkdir()
+    path = edir / f"{name}.lox"
+    path.write_text(src)
+    emit = run([str(emitter), "--emit-c", str(path)])
+    assert emit.returncode == 0, f"emit {name} [{label}]: {emit.stderr}"
+    cpath = edir / f"{name}.c"
+    cbin = edir / f"{name}.bin"
+    compile_emitted(cpath, cbin)
+    return run([str(cbin)])
+
+
 def check(tmp, name, src, expected):
     path = tmp / f"{name}.lox"
     path.write_text(src)
     vm = run([str(LOX), str(path)])
     assert (vm.returncode, vm.stdout, vm.stderr) == (0, expected, ""), f"VM {name}: {vm.returncode} {vm.stdout!r} {vm.stderr!r}"
-    emit = run([str(LOX), "--emit-c", str(path)])
-    assert emit.returncode == 0, f"emit {name}: {emit.stderr}"
-    cpath = tmp / f"{name}.c"
-    cbin = tmp / f"{name}.bin"
-    compile_emitted(cpath, cbin)
-    cg = run([str(cbin)])
-    assert (cg.returncode, cg.stdout, cg.stderr) == (0, expected, ""), f"C {name}: {cg.returncode} {cg.stdout!r} {cg.stderr!r}"
+    for label, emitter in (("goose", LOX), ("c", C_EMITTER)):
+        cg = emit_run(tmp, name, label, emitter, src)
+        assert (cg.returncode, cg.stdout, cg.stderr) == (0, expected, ""), f"C {name} [{label}]: {cg.returncode} {cg.stdout!r} {cg.stderr!r}"
+
+
+def check_runtime_error(tmp, name, src, expected_stderr):
+    path = tmp / f"{name}.lox"
+    path.write_text(src)
+    vm = run([str(LOX), str(path)])
+    expected = (70, "", expected_stderr)
+    assert (vm.returncode, vm.stdout, vm.stderr) == expected, f"VM {name}: {vm.returncode} {vm.stdout!r} {vm.stderr!r}"
+    for label, emitter in (("goose", LOX), ("c", C_EMITTER)):
+        cg = emit_run(tmp, name, label, emitter, src)
+        assert (cg.returncode, cg.stdout, cg.stderr) == expected, f"C {name} [{label}]: {cg.returncode} {cg.stdout!r} {cg.stderr!r}"
+
+
+def check_emit_error(tmp, name, src, expected_code, expected_stderr):
+    path = tmp / f"{name}.lox"
+    path.write_text(src)
+    vm = run([str(LOX), str(path)])
+    expected = (expected_code, "", expected_stderr)
+    assert (vm.returncode, vm.stdout, vm.stderr) == expected, f"VM {name}: {vm.returncode} {vm.stdout!r} {vm.stderr!r}"
+    for label, emitter in (("goose", LOX), ("c", C_EMITTER)):
+        edir = tmp / f"{name}_{label}"
+        edir.mkdir()
+        lpath = edir / f"{name}.lox"
+        lpath.write_text(src)
+        emit = run([str(emitter), "--emit-c", str(lpath)])
+        assert (emit.returncode, emit.stdout, emit.stderr) == expected, f"emit {name} [{label}]: {emit.returncode} {emit.stdout!r} {emit.stderr!r}"
+        assert not lpath.with_suffix(".c").exists(), f"emit {name} [{label}] left a .c file"
 
 
 def main():
@@ -113,7 +150,51 @@ print s;
         check(tmp, "redef", "fun f(){return 1;}\nprint f();\nfun f(){return 2;}\nprint f();\n", "1\n2\n")
         check(tmp, "redef2", "var f = 2;\nfun f(){ return 1; }\nprint f();\n", "1\n")
 
-        # 5. Existing unreadable file diagnostic.
+        # 5. OOP/codegen edge cases.
+        check(tmp, "clock_class", "class clock {}\n", "")
+        check(tmp, "clock_class_method", "class clock { m() { return 1; } }\n", "")
+        check_runtime_error(
+            tmp,
+            "invoke_order",
+            "undefinedReceiver.method(undefinedArg);\n",
+            "Undefined variable 'undefinedReceiver'.\n[line 1] in script\n",
+        )
+        check_runtime_error(
+            tmp,
+            "call_order",
+            "undefinedFun(undefinedArg);\n",
+            "Undefined variable 'undefinedFun'.\n[line 1] in script\n",
+        )
+        check_runtime_error(
+            tmp,
+            "binary_order",
+            "print undefinedA + undefinedB;\n",
+            "Undefined variable 'undefinedA'.\n[line 1] in script\n",
+        )
+        check_runtime_error(
+            tmp,
+            "set_error_line",
+            "var a = 1;\na.foo =\n  2;\n",
+            "Only instances have fields.\n[line 3] in script\n",
+        )
+        body = " ".join(["nil;"] * 32762)
+        check_emit_error(
+            tmp,
+            "for_jump_limit",
+            f"for (; false; nil) {{ {body} }}\n",
+            65,
+            "[line 1] Error at '}': Too much code to jump over.\n",
+        )
+        body = " ".join(["nil;"] * 32764)
+        check_emit_error(
+            tmp,
+            "for_loop_limit",
+            f"for (; false; nil) {{ {body} }}\n",
+            65,
+            "[line 1] Error at '}': Loop body too large.\n",
+        )
+
+        # 6. Existing unreadable file diagnostic.
         unreadable = tmp / "unreadable.lox"
         unreadable.write_text("print 1;\n")
         os.chmod(unreadable, 0)

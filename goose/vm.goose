@@ -18,6 +18,7 @@ fn vm_init() {
     vm_reset_stack();
     let name = copy_string("clock");
     clock_name_id = name;
+    init_name_id = copy_string("init");
     global_define(name, Value.Native { id: 0 });
 }
 
@@ -111,6 +112,12 @@ fn vm_fail_arity(want: i32, got: i32) -> bool {
     return vm_fail(buf);
 }
 
+fn vm_fail_property(name_id: i32) -> bool {
+    var buf: u8[>..] = [];
+    format(buf, "Undefined property '", string_bytes(name_id), "'.");
+    return vm_fail(buf);
+}
+
 fn print_function_name(fid: i32) {
     let name = funs[fid].name;
     if name < 0 {
@@ -137,6 +144,22 @@ fn print_value(v: Value) {
         Fun f => { print_function_name(f.id); },
         Closure c => { print_function_name(closures.items[c.id].fun); },
         Native n => { write_stdout("<native fn>"); },
+        Class c => { write_stdout(string_bytes(classes.items[c.id].name)); },
+        Instance i => {
+            let k = instances.items[i.id].klass;
+            if k >= 0 && k < classes.items.len {
+                write_stdout(string_bytes(classes.items[k].name));
+            }
+            write_stdout(" instance");
+        },
+        BoundMethod b => {
+            let cid = bound_methods.items[b.id].method;
+            if cid >= 0 && cid < closures.items.len {
+                print_function_name(closures.items[cid].fun);
+            } else {
+                write_stdout("<fn ?>");
+            }
+        },
     }
 }
 
@@ -212,10 +235,69 @@ fn call_closure(cid: i32, arg_count: i32) -> bool {
     return true;
 }
 
+fn method_closure_id(v: Value) -> i32 {
+    match v {
+        Closure c => { return c.id; },
+        _ => { return -1; },
+    }
+}
+
+inline fn lookup_method_closure(class_id: i32, name_id: i32) -> i32 {
+    if class_id < 0 || class_id >= classes.items.len { return -1; }
+    let e = table_find(classes.items[class_id].methods, name_id);
+    if e == -1 { return -1; }
+    return method_closure_id(table_entries.items[e].value);
+}
+
+inline fn invoke_from_class(class_id: i32, name_id: i32, arg_count: i32) -> bool {
+    let cid = lookup_method_closure(class_id, name_id);
+    if cid < 0 {
+        return vm_fail_property(name_id);
+    }
+    return call_closure(cid, arg_count);
+}
+
+inline fn invoke(name_id: i32, arg_count: i32) -> bool {
+    let receiver_slot = vm_stack_top - 1 - arg_count;
+    let receiver = vm_stack[receiver_slot];
+    match receiver {
+        Instance inst => {
+            let field_e = table_find(instances.items[inst.id].fields, name_id);
+            if field_e != -1 {
+                let value = table_entries.items[field_e].value;
+                vm_stack[receiver_slot] = value;
+                return call_value(value, arg_count);
+            }
+            return invoke_from_class(instances.items[inst.id].klass, name_id, arg_count);
+        },
+        _ => {
+            return vm_fail("Only instances have methods.");
+        },
+    }
+}
+
 fn call_value(callee: Value, arg_count: i32) -> bool {
     match callee {
         Closure c => {
             return call_closure(c.id, arg_count);
+        },
+        BoundMethod b => {
+            let bm = bound_methods.items[b.id];
+            vm_stack[vm_stack_top - 1 - arg_count] = bm.receiver;
+            return call_closure(bm.method, arg_count);
+        },
+        Class k => {
+            let inst_id = new_instance(k.id);
+            vm_stack[vm_stack_top - 1 - arg_count] = Value.Instance { id: inst_id };
+            let e = table_find(classes.items[k.id].methods, init_name_id);
+            if e != -1 {
+                let cid = method_closure_id(table_entries.items[e].value);
+                return call_closure(cid, arg_count);
+            }
+            if arg_count != 0 {
+                return vm_fail_arity(0, arg_count);
+            }
+            return true;
         },
         Native n => {
             let result = Value.Num { n: clock() };
@@ -252,336 +334,504 @@ fn run_vm() -> bool {
         let op = code[ip];
         ip += 1;
 
-        if op == OP_CONSTANT {
-            let idx = code[ip] as i32;
-            ip += 1;
-            vm_stack[top] = const_values[cbase + idx];
-            top += 1;
-        } else if op == OP_NIL {
-            vm_stack[top] = Value.Nil;
-            top += 1;
-        } else if op == OP_TRUE {
-            vm_stack[top] = Value.Bool { b: true };
-            top += 1;
-        } else if op == OP_FALSE {
-            vm_stack[top] = Value.Bool { b: false };
-            top += 1;
-        } else if op == OP_POP {
-            top -= 1;
-        } else if op == OP_GET_LOCAL {
-            let slot = code[ip] as i32;
-            ip += 1;
-            vm_stack[top] = vm_stack[base + slot];
-            top += 1;
-        } else if op == OP_SET_LOCAL {
-            let slot = code[ip] as i32;
-            ip += 1;
-            vm_stack[base + slot] = vm_stack[top - 1];
-        } else if op == OP_GET_GLOBAL {
-            let idx = code[ip] as i32;
-            ip += 1;
-            let name_id = as_str_id(const_values[cbase + idx]);
-            if name_id < 0 || name_id >= globals.len {
-                call_frames[fi].ip = ip;
-                return vm_fail_undefined(name_id);
-            }
-            let slot = globals[name_id];
-            if !slot.defined {
-                call_frames[fi].ip = ip;
-                return vm_fail_undefined(name_id);
-            }
-            vm_stack[top] = slot.value;
-            top += 1;
-        } else if op == OP_DEFINE_GLOBAL {
-            let idx = code[ip] as i32;
-            ip += 1;
-            let name_id = as_str_id(const_values[cbase + idx]);
-            global_define(name_id, vm_stack[top - 1]);
-            top -= 1;
-        } else if op == OP_SET_GLOBAL {
-            let idx = code[ip] as i32;
-            ip += 1;
-            let name_id = as_str_id(const_values[cbase + idx]);
-            if name_id < 0 || name_id >= globals.len {
-                call_frames[fi].ip = ip;
-                return vm_fail_undefined(name_id);
-            }
-            if !globals[name_id].defined {
-                call_frames[fi].ip = ip;
-                return vm_fail_undefined(name_id);
-            }
-            globals[name_id].value = vm_stack[top - 1];
-        } else if op == OP_GET_UPVALUE {
-            let slot = code[ip] as i32;
-            ip += 1;
-            let cid = call_frames[fi].closure;
-            let upid = closure_upvalues.items[closures.items[cid].upvalue_start + slot];
-            vm_stack[top] = read_upvalue(upid);
-            top += 1;
-        } else if op == OP_SET_UPVALUE {
-            let slot = code[ip] as i32;
-            ip += 1;
-            let cid = call_frames[fi].closure;
-            let upid = closure_upvalues.items[closures.items[cid].upvalue_start + slot];
-            write_upvalue(upid, vm_stack[top - 1]);
-        } else if op == OP_EQUAL {
-            let b = vm_stack[top - 1];
-            let a = vm_stack[top - 2];
-            top -= 2;
-            vm_stack[top] = Value.Bool { b: values_equal(a, b) };
-            top += 1;
-        } else if op == OP_GREATER {
-            let bv = vm_stack[top - 1];
-            let av = vm_stack[top - 2];
-            match bv {
-                Num bn => {
-                    match av {
-                        Num an => {
-                            top -= 2;
-                            vm_stack[top] = Value.Bool { b: an.n > bn.n };
-                            top += 1;
-                        },
-                        _ => {
-                            call_frames[fi].ip = ip;
-                            return vm_fail("Operands must be numbers.");
-                        },
-                    }
-                },
-                _ => {
-                    call_frames[fi].ip = ip;
-                    return vm_fail("Operands must be numbers.");
-                },
-            }
-        } else if op == OP_LESS {
-            let bv = vm_stack[top - 1];
-            let av = vm_stack[top - 2];
-            match bv {
-                Num bn => {
-                    match av {
-                        Num an => {
-                            top -= 2;
-                            vm_stack[top] = Value.Bool { b: an.n < bn.n };
-                            top += 1;
-                        },
-                        _ => {
-                            call_frames[fi].ip = ip;
-                            return vm_fail("Operands must be numbers.");
-                        },
-                    }
-                },
-                _ => {
-                    call_frames[fi].ip = ip;
-                    return vm_fail("Operands must be numbers.");
-                },
-            }
-        } else if op == OP_ADD {
-            let bv = vm_stack[top - 1];
-            let av = vm_stack[top - 2];
-            match bv {
-                Str bs => {
-                    match av {
-                        Str asv => {
-                            // Keep operands rooted on the stack while
-                            // concat_strings may trigger a collection.
-                            vm_sync_gc(fi, top, ip);
-                            let r = concat_strings(asv.id, bs.id);
-                            top -= 2;
-                            vm_stack[top] = Value.Str { id: r };
-                            top += 1;
-                        },
-                        _ => {
-                            call_frames[fi].ip = ip;
-                            return vm_fail("Operands must be two numbers or two strings.");
-                        },
-                    }
-                },
-                Num bn => {
-                    match av {
-                        Num an => {
-                            top -= 2;
-                            vm_stack[top] = Value.Num { n: an.n + bn.n };
-                            top += 1;
-                        },
-                        _ => {
-                            call_frames[fi].ip = ip;
-                            return vm_fail("Operands must be two numbers or two strings.");
-                        },
-                    }
-                },
-                _ => {
-                    call_frames[fi].ip = ip;
-                    return vm_fail("Operands must be two numbers or two strings.");
-                },
-            }
-        } else if op == OP_SUBTRACT {
-            let bv = vm_stack[top - 1];
-            let av = vm_stack[top - 2];
-            match bv {
-                Num bn => {
-                    match av {
-                        Num an => {
-                            top -= 2;
-                            vm_stack[top] = Value.Num { n: an.n - bn.n };
-                            top += 1;
-                        },
-                        _ => {
-                            call_frames[fi].ip = ip;
-                            return vm_fail("Operands must be numbers.");
-                        },
-                    }
-                },
-                _ => {
-                    call_frames[fi].ip = ip;
-                    return vm_fail("Operands must be numbers.");
-                },
-            }
-        } else if op == OP_MULTIPLY {
-            let bv = vm_stack[top - 1];
-            let av = vm_stack[top - 2];
-            match bv {
-                Num bn => {
-                    match av {
-                        Num an => {
-                            top -= 2;
-                            vm_stack[top] = Value.Num { n: an.n * bn.n };
-                            top += 1;
-                        },
-                        _ => {
-                            call_frames[fi].ip = ip;
-                            return vm_fail("Operands must be numbers.");
-                        },
-                    }
-                },
-                _ => {
-                    call_frames[fi].ip = ip;
-                    return vm_fail("Operands must be numbers.");
-                },
-            }
-        } else if op == OP_DIVIDE {
-            let bv = vm_stack[top - 1];
-            let av = vm_stack[top - 2];
-            match bv {
-                Num bn => {
-                    match av {
-                        Num an => {
-                            top -= 2;
-                            vm_stack[top] = Value.Num { n: an.n / bn.n };
-                            top += 1;
-                        },
-                        _ => {
-                            call_frames[fi].ip = ip;
-                            return vm_fail("Operands must be numbers.");
-                        },
-                    }
-                },
-                _ => {
-                    call_frames[fi].ip = ip;
-                    return vm_fail("Operands must be numbers.");
-                },
-            }
-        } else if op == OP_NOT {
-            let v = vm_stack[top - 1];
-            top -= 1;
-            vm_stack[top] = Value.Bool { b: value_falsey(v) };
-            top += 1;
-        } else if op == OP_NEGATE {
-            let v = vm_stack[top - 1];
-            match v {
-                Num n => {
-                    top -= 1;
-                    vm_stack[top] = Value.Num { n: -n.n };
-                    top += 1;
-                },
-                _ => {
-                    call_frames[fi].ip = ip;
-                    return vm_fail("Operand must be a number.");
-                },
-            }
-        } else if op == OP_PRINT {
-            let v = vm_stack[top - 1];
-            top -= 1;
-            print_value(v);
-            write_stdout("\n");
-        } else if op == OP_JUMP {
-            let hi = code[ip] as i32;
-            let lo = code[ip + 1] as i32;
-            ip += 2;
-            ip += (hi << 8) | lo;
-        } else if op == OP_JUMP_IF_FALSE {
-            let hi = code[ip] as i32;
-            let lo = code[ip + 1] as i32;
-            ip += 2;
-            if value_falsey(vm_stack[top - 1]) {
-                ip += (hi << 8) | lo;
-            }
-        } else if op == OP_LOOP {
-            let hi = code[ip] as i32;
-            let lo = code[ip + 1] as i32;
-            ip += 2;
-            ip -= (hi << 8) | lo;
-        } else if op == OP_CALL {
-            let arg_count = code[ip] as i32;
-            ip += 1;
-            vm_sync_gc(fi, top, ip);
-            let callee = vm_stack[top - 1 - arg_count];
-            if !call_value(callee, arg_count) {
-                return false;
-            }
-            fi = vm_frame_count - 1;
-            fid = closures.items[call_frames[fi].closure].fun;
-            code = func_code_slice(fid);
-            cbase = funs[fid].const_start;
-            ip = call_frames[fi].ip;
-            base = call_frames[fi].slots;
-            top = vm_stack_top;
-        } else if op == OP_CLOSURE {
-            let idx = code[ip] as i32;
-            ip += 1;
-            let fun_id = as_fun_id(const_values[cbase + idx]);
-            vm_sync_gc(fi, top, ip);
-            let cid = new_closure(fun_id);
-            vm_stack[top] = Value.Closure { id: cid };
-            top += 1;
-            let upc = funs[fun_id].upvalue_count;
-            let encl_cid = call_frames[fi].closure;
-            let cstart = closures.items[cid].upvalue_start;
-            var i = 0;
-            while i < upc {
-                let is_local = code[ip];
-                let index = code[ip + 1] as i32;
-                ip += 2;
-                if is_local != 0 {
-                    let upid = capture_upvalue(base + index);
-                    closure_upvalues.items[cstart + i] = upid;
-                } else {
-                    let es = closures.items[encl_cid].upvalue_start;
-                    closure_upvalues.items[cstart + i] = closure_upvalues.items[es + index];
-                }
-                i += 1;
-            }
-        } else if op == OP_CLOSE_UPVALUE {
-            close_upvalues(top - 1);
-            top -= 1;
-        } else if op == OP_RETURN {
-            let result = vm_stack[top - 1];
-            top -= 1;
-            close_upvalues(call_frames[fi].slots);
-            vm_frame_count -= 1;
-            if vm_frame_count == 0 {
+        match op {
+            Constant c => {
+                let idx = c.idx as i32;
+                vm_stack[top] = const_values[cbase + idx];
+                top += 1;
+            },
+            Nil => {
+                vm_stack[top] = Value.Nil;
+                top += 1;
+            },
+            True => {
+                vm_stack[top] = Value.Bool { b: true };
+                top += 1;
+            },
+            False => {
+                vm_stack[top] = Value.Bool { b: false };
+                top += 1;
+            },
+            Pop => {
                 top -= 1;
-                vm_stack_top = top;
-                return true;
-            }
-            let slots = call_frames[fi].slots;
-            top = slots;
-            vm_stack[top] = result;
-            top += 1;
-            fi = vm_frame_count - 1;
-            fid = closures.items[call_frames[fi].closure].fun;
-            code = func_code_slice(fid);
-            cbase = funs[fid].const_start;
-            ip = call_frames[fi].ip;
-            base = call_frames[fi].slots;
+            },
+            GetLocal s => {
+                let slot = s.slot as i32;
+                vm_stack[top] = vm_stack[base + slot];
+                top += 1;
+            },
+            SetLocal s => {
+                let slot = s.slot as i32;
+                vm_stack[base + slot] = vm_stack[top - 1];
+            },
+            GetGlobal g => {
+                let idx = g.idx as i32;
+                let name_id = as_str_id(const_values[cbase + idx]);
+                if name_id < 0 || name_id >= globals.len {
+                    call_frames[fi].ip = ip;
+                    return vm_fail_undefined(name_id);
+                }
+                let slot = globals[name_id];
+                if !slot.defined {
+                    call_frames[fi].ip = ip;
+                    return vm_fail_undefined(name_id);
+                }
+                vm_stack[top] = slot.value;
+                top += 1;
+            },
+            DefineGlobal g => {
+                let idx = g.idx as i32;
+                let name_id = as_str_id(const_values[cbase + idx]);
+                global_define(name_id, vm_stack[top - 1]);
+                top -= 1;
+            },
+            SetGlobal g => {
+                let idx = g.idx as i32;
+                let name_id = as_str_id(const_values[cbase + idx]);
+                if name_id < 0 || name_id >= globals.len {
+                    call_frames[fi].ip = ip;
+                    return vm_fail_undefined(name_id);
+                }
+                if !globals[name_id].defined {
+                    call_frames[fi].ip = ip;
+                    return vm_fail_undefined(name_id);
+                }
+                globals[name_id].value = vm_stack[top - 1];
+            },
+            GetUpvalue u => {
+                let slot = u.slot as i32;
+                let cid = call_frames[fi].closure;
+                let upid = closure_upvalues.items[closures.items[cid].upvalue_start + slot];
+                vm_stack[top] = read_upvalue(upid);
+                top += 1;
+            },
+            SetUpvalue u => {
+                let slot = u.slot as i32;
+                let cid = call_frames[fi].closure;
+                let upid = closure_upvalues.items[closures.items[cid].upvalue_start + slot];
+                write_upvalue(upid, vm_stack[top - 1]);
+            },
+            GetProperty gp => {
+                let idx = gp.idx as i32;
+                let name_id = as_str_id(const_values[cbase + idx]);
+                let receiver = vm_stack[top - 1];
+                match receiver {
+                    Instance inst => {
+                        let field_e = table_find(instances.items[inst.id].fields, name_id);
+                        if field_e != -1 {
+                            vm_stack[top - 1] = table_entries.items[field_e].value;
+                        } else {
+                            let cid = lookup_method_closure(instances.items[inst.id].klass, name_id);
+                            if cid < 0 {
+                                call_frames[fi].ip = ip;
+                                return vm_fail_property(name_id);
+                            }
+                            vm_sync_gc(fi, top, ip);
+                            let bid = new_bound_method(vm_stack[top - 1], cid);
+                            vm_stack[top - 1] = Value.BoundMethod { id: bid };
+                        }
+                    },
+                    _ => {
+                        call_frames[fi].ip = ip;
+                        return vm_fail("Only instances have properties.");
+                    },
+                }
+            },
+            SetProperty sp => {
+                let idx = sp.idx as i32;
+                let name_id = as_str_id(const_values[cbase + idx]);
+                let receiver = vm_stack[top - 2];
+                match receiver {
+                    Instance inst => {
+                        let value = vm_stack[top - 1];
+                        instances.items[inst.id].fields =
+                            table_set(instances.items[inst.id].fields, name_id, value);
+                        vm_stack[top - 2] = value;
+                        top -= 1;
+                    },
+                    _ => {
+                        call_frames[fi].ip = ip;
+                        return vm_fail("Only instances have fields.");
+                    },
+                }
+            },
+            GetSuper gs => {
+                let idx = gs.idx as i32;
+                let name_id = as_str_id(const_values[cbase + idx]);
+                let superclass = vm_stack[top - 1];
+                match superclass {
+                    Class sc => {
+                        let cid = lookup_method_closure(sc.id, name_id);
+                        if cid < 0 {
+                            call_frames[fi].ip = ip;
+                            return vm_fail_property(name_id);
+                        }
+                        top -= 1;
+                        vm_sync_gc(fi, top, ip);
+                        let bid = new_bound_method(vm_stack[top - 1], cid);
+                        vm_stack[top - 1] = Value.BoundMethod { id: bid };
+                    },
+                    _ => {
+                        call_frames[fi].ip = ip;
+                        return vm_fail("Superclass must be a class.");
+                    },
+                }
+            },
+            Class c => {
+                let idx = c.idx as i32;
+                let name_id = as_str_id(const_values[cbase + idx]);
+                vm_sync_gc(fi, top, ip);
+                let cid = new_class(name_id);
+                vm_stack[top] = Value.Class { id: cid };
+                top += 1;
+            },
+            Inherit => {
+                let superclass = vm_stack[top - 2];
+                let subclass = vm_stack[top - 1];
+                match superclass {
+                    Class sc => {
+                        match subclass {
+                            Class sub => {
+                                classes.items[sub.id].methods = table_add_all(
+                                    classes.items[sc.id].methods,
+                                    classes.items[sub.id].methods);
+                                top -= 1;
+                            },
+                            _ => {
+                                call_frames[fi].ip = ip;
+                                return vm_fail("Superclass must be a class.");
+                            },
+                        }
+                    },
+                    _ => {
+                        call_frames[fi].ip = ip;
+                        return vm_fail("Superclass must be a class.");
+                    },
+                }
+            },
+            Method m => {
+                let idx = m.idx as i32;
+                let name_id = as_str_id(const_values[cbase + idx]);
+                let method_val = vm_stack[top - 1];
+                let klass = vm_stack[top - 2];
+                match klass {
+                    Class cl => {
+                        classes.items[cl.id].methods =
+                            table_set(classes.items[cl.id].methods, name_id, method_val);
+                        top -= 1;
+                    },
+                    _ => {
+                        call_frames[fi].ip = ip;
+                        return vm_fail("Only classes have methods.");
+                    },
+                }
+            },
+            Invoke inv => {
+                let idx = inv.idx as i32;
+                let name_id = as_str_id(const_values[cbase + idx]);
+                let arg_count = inv.arg_count as i32;
+                vm_sync_gc(fi, top, ip);
+                if !invoke(name_id, arg_count) {
+                    return false;
+                }
+                fi = vm_frame_count - 1;
+                fid = closures.items[call_frames[fi].closure].fun;
+                code = func_code_slice(fid);
+                cbase = funs[fid].const_start;
+                ip = call_frames[fi].ip;
+                base = call_frames[fi].slots;
+                top = vm_stack_top;
+            },
+            SuperInvoke si => {
+                let idx = si.idx as i32;
+                let name_id = as_str_id(const_values[cbase + idx]);
+                let arg_count = si.arg_count as i32;
+                let superclass = vm_stack[top - 1];
+                match superclass {
+                    Class sc => {
+                        top -= 1;
+                        vm_sync_gc(fi, top, ip);
+                        if !invoke_from_class(sc.id, name_id, arg_count) {
+                            return false;
+                        }
+                        fi = vm_frame_count - 1;
+                        fid = closures.items[call_frames[fi].closure].fun;
+                        code = func_code_slice(fid);
+                        cbase = funs[fid].const_start;
+                        ip = call_frames[fi].ip;
+                        base = call_frames[fi].slots;
+                        top = vm_stack_top;
+                    },
+                    _ => {
+                        call_frames[fi].ip = ip;
+                        return vm_fail("Superclass must be a class.");
+                    },
+                }
+            },
+            Equal => {
+                let b = vm_stack[top - 1];
+                let a = vm_stack[top - 2];
+                top -= 2;
+                vm_stack[top] = Value.Bool { b: values_equal(a, b) };
+                top += 1;
+            },
+            Greater => {
+                let bv = vm_stack[top - 1];
+                let av = vm_stack[top - 2];
+                match bv {
+                    Num bn => {
+                        match av {
+                            Num an => {
+                                top -= 2;
+                                vm_stack[top] = Value.Bool { b: an.n > bn.n };
+                                top += 1;
+                            },
+                            _ => {
+                                call_frames[fi].ip = ip;
+                                return vm_fail("Operands must be numbers.");
+                            },
+                        }
+                    },
+                    _ => {
+                        call_frames[fi].ip = ip;
+                        return vm_fail("Operands must be numbers.");
+                    },
+                }
+            },
+            Less => {
+                let bv = vm_stack[top - 1];
+                let av = vm_stack[top - 2];
+                match bv {
+                    Num bn => {
+                        match av {
+                            Num an => {
+                                top -= 2;
+                                vm_stack[top] = Value.Bool { b: an.n < bn.n };
+                                top += 1;
+                            },
+                            _ => {
+                                call_frames[fi].ip = ip;
+                                return vm_fail("Operands must be numbers.");
+                            },
+                        }
+                    },
+                    _ => {
+                        call_frames[fi].ip = ip;
+                        return vm_fail("Operands must be numbers.");
+                    },
+                }
+            },
+            Add => {
+                let bv = vm_stack[top - 1];
+                let av = vm_stack[top - 2];
+                match bv {
+                    Str bs => {
+                        match av {
+                            Str asv => {
+                                // Keep operands rooted on the stack while
+                                // concat_strings may trigger a collection.
+                                vm_sync_gc(fi, top, ip);
+                                let r = concat_strings(asv.id, bs.id);
+                                top -= 2;
+                                vm_stack[top] = Value.Str { id: r };
+                                top += 1;
+                            },
+                            _ => {
+                                call_frames[fi].ip = ip;
+                                return vm_fail("Operands must be two numbers or two strings.");
+                            },
+                        }
+                    },
+                    Num bn => {
+                        match av {
+                            Num an => {
+                                top -= 2;
+                                vm_stack[top] = Value.Num { n: an.n + bn.n };
+                                top += 1;
+                            },
+                            _ => {
+                                call_frames[fi].ip = ip;
+                                return vm_fail("Operands must be two numbers or two strings.");
+                            },
+                        }
+                    },
+                    _ => {
+                        call_frames[fi].ip = ip;
+                        return vm_fail("Operands must be two numbers or two strings.");
+                    },
+                }
+            },
+            Subtract => {
+                let bv = vm_stack[top - 1];
+                let av = vm_stack[top - 2];
+                match bv {
+                    Num bn => {
+                        match av {
+                            Num an => {
+                                top -= 2;
+                                vm_stack[top] = Value.Num { n: an.n - bn.n };
+                                top += 1;
+                            },
+                            _ => {
+                                call_frames[fi].ip = ip;
+                                return vm_fail("Operands must be numbers.");
+                            },
+                        }
+                    },
+                    _ => {
+                        call_frames[fi].ip = ip;
+                        return vm_fail("Operands must be numbers.");
+                    },
+                }
+            },
+            Multiply => {
+                let bv = vm_stack[top - 1];
+                let av = vm_stack[top - 2];
+                match bv {
+                    Num bn => {
+                        match av {
+                            Num an => {
+                                top -= 2;
+                                vm_stack[top] = Value.Num { n: an.n * bn.n };
+                                top += 1;
+                            },
+                            _ => {
+                                call_frames[fi].ip = ip;
+                                return vm_fail("Operands must be numbers.");
+                            },
+                        }
+                    },
+                    _ => {
+                        call_frames[fi].ip = ip;
+                        return vm_fail("Operands must be numbers.");
+                    },
+                }
+            },
+            Divide => {
+                let bv = vm_stack[top - 1];
+                let av = vm_stack[top - 2];
+                match bv {
+                    Num bn => {
+                        match av {
+                            Num an => {
+                                top -= 2;
+                                vm_stack[top] = Value.Num { n: an.n / bn.n };
+                                top += 1;
+                            },
+                            _ => {
+                                call_frames[fi].ip = ip;
+                                return vm_fail("Operands must be numbers.");
+                            },
+                        }
+                    },
+                    _ => {
+                        call_frames[fi].ip = ip;
+                        return vm_fail("Operands must be numbers.");
+                    },
+                }
+            },
+            Not => {
+                let v = vm_stack[top - 1];
+                top -= 1;
+                vm_stack[top] = Value.Bool { b: value_falsey(v) };
+                top += 1;
+            },
+            Negate => {
+                let v = vm_stack[top - 1];
+                match v {
+                    Num n => {
+                        top -= 1;
+                        vm_stack[top] = Value.Num { n: -n.n };
+                        top += 1;
+                    },
+                    _ => {
+                        call_frames[fi].ip = ip;
+                        return vm_fail("Operand must be a number.");
+                    },
+                }
+            },
+            Print => {
+                let v = vm_stack[top - 1];
+                top -= 1;
+                print_value(v);
+                write_stdout("\n");
+            },
+            Jump j => {
+                ip += j.offset;
+            },
+            JumpIfFalse j => {
+                if value_falsey(vm_stack[top - 1]) {
+                    ip += j.offset;
+                }
+            },
+            Loop l => {
+                ip -= l.offset;
+            },
+            Call c => {
+                let arg_count = c.arg_count as i32;
+                vm_sync_gc(fi, top, ip);
+                let callee = vm_stack[top - 1 - arg_count];
+                if !call_value(callee, arg_count) {
+                    return false;
+                }
+                fi = vm_frame_count - 1;
+                fid = closures.items[call_frames[fi].closure].fun;
+                code = func_code_slice(fid);
+                cbase = funs[fid].const_start;
+                ip = call_frames[fi].ip;
+                base = call_frames[fi].slots;
+                top = vm_stack_top;
+            },
+            Closure cl => {
+                let idx = cl.idx as i32;
+                let fun_id = as_fun_id(const_values[cbase + idx]);
+                vm_sync_gc(fi, top, ip);
+                let cid = new_closure(fun_id);
+                vm_stack[top] = Value.Closure { id: cid };
+                top += 1;
+                let upc = funs[fun_id].upvalue_count;
+                let dstart = funs[fun_id].upvalue_desc_start;
+                let encl_cid = call_frames[fi].closure;
+                let cstart = closures.items[cid].upvalue_start;
+                var i = 0;
+                while i < upc {
+                    let d = upvalue_descs[dstart + i];
+                    let index = d.index as i32;
+                    if d.is_local {
+                        let upid = capture_upvalue(base + index);
+                        closure_upvalues.items[cstart + i] = upid;
+                    } else {
+                        let es = closures.items[encl_cid].upvalue_start;
+                        closure_upvalues.items[cstart + i] = closure_upvalues.items[es + index];
+                    }
+                    i += 1;
+                }
+            },
+            CloseUpvalue => {
+                close_upvalues(top - 1);
+                top -= 1;
+            },
+            Return => {
+                let result = vm_stack[top - 1];
+                top -= 1;
+                close_upvalues(call_frames[fi].slots);
+                vm_frame_count -= 1;
+                if vm_frame_count == 0 {
+                    top -= 1;
+                    vm_stack_top = top;
+                    return true;
+                }
+                let slots = call_frames[fi].slots;
+                top = slots;
+                vm_stack[top] = result;
+                top += 1;
+                fi = vm_frame_count - 1;
+                fid = closures.items[call_frames[fi].closure].fun;
+                code = func_code_slice(fid);
+                cbase = funs[fid].const_start;
+                ip = call_frames[fi].ip;
+                base = call_frames[fi].slots;
+            },
         }
     }
     return false;
@@ -613,6 +863,10 @@ fn vm_release_file() {
     page_dirs.clear();
     code_bytes.clear();
     code_lines.clear();
+    code_ops.clear();
+    code_instr_lines.clear();
+    upvalue_descs.clear();
+    decode_map.clear();
     const_values.clear();
     closures.release_all() { };
     closure_upvalues.recycle_all();
@@ -620,5 +874,6 @@ fn vm_release_file() {
     heap_reset();
     source_store.clear();
     clock_name_id = -1;
+    init_name_id = -1;
     gc_reset();
 }

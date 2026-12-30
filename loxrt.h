@@ -33,7 +33,16 @@ extern LoxCell* lox_cells;
 
 void lox_print(Value value);
 void lox_arity(int line, int want, int got) LOXRT_NORETURN;
+void lox_stack_overflow(int line) LOXRT_NORETURN;
 Value lox_clock(void);
+
+// Active Lox user call depth (the script frame is implicit frame 0).
+extern int lox_call_depth;
+
+// Runtime call-stack frames for clox-identical crash traces. Push updates
+// the caller's current line and enforces the 64-frame limit.
+void lox_push_frame(ObjCFun* function, int line);
+void lox_pop_frame(void);
 
 // Undefined-variable abort: mirrors the VM's OP_GET/SET_GLOBAL failure
 // (message + exit 70). Lets generated code defer the check to runtime,
@@ -45,6 +54,20 @@ Value lox_add_slow(Value a, Value b, int line);
 Value lox_call_slow(Value callee, Value* args, int argCount, int line);
 void lox_number_error(int line) LOXRT_NORETURN;
 void lox_operand_error(int line) LOXRT_NORETURN;
+
+// OOP runtime helpers (classes, instances, fields, methods, inheritance).
+Value lox_class(const char* name, int length);
+void lox_inherit(Value subclass, Value superclass, int line);
+void lox_method(Value klass, const char* name, int length, Value method);
+Value lox_get_property(Value object, const char* name, int length, int line);
+Value lox_set_property(Value object, const char* name, int length, Value value,
+                       int line);
+Value lox_invoke(Value receiver, const char* name, int length, Value* args,
+                 int argCount, int line);
+Value lox_super_get(Value receiver, Value superclass, const char* name,
+                    int length, int line);
+Value lox_super_invoke(Value receiver, Value superclass, const char* name,
+                       int length, Value* args, int argCount, int line);
 
 #ifndef LOXRT_SOURCE
 static inline bool lox_is_falsey(Value value) {
@@ -122,7 +145,12 @@ static inline Value lox_call(Value callee, Value* args, int argCount, int line) 
     if (argCount != function->arity) {
       lox_arity(line, function->arity, argCount);
     }
-    return function->function(function, args, argCount, line);
+    lox_push_frame(function, line);
+    Value result = function->function(
+        function, function->hasReceiver ? function->receiver : NIL_VAL,
+        args, argCount, line);
+    lox_pop_frame();
+    return result;
   }
   return lox_call_slow(callee, args, argCount, line);
 }

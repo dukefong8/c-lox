@@ -1,9 +1,10 @@
 // Mark-sweep collector for the VM's GC-managed stores: strings (slots and
-// byte runs), closures (slots and upvalue-id runs), and upvalues.
+// byte runs), closures (slots and upvalue-id runs), upvalues, classes,
+// instances, bound methods, and the property/method table entries they own.
 //
-// Collections are triggered only at runtime allocation points: closure
-// creation and string concatenation. Compile-time interning in copy_string
-// never triggers a collection.
+// Collections are triggered only at runtime allocation points: closures,
+// strings, classes, instances, and bound methods. Compile-time interning in
+// copy_string never triggers a collection.
 //
 // Linear pool handles do not fit GC objects. A GC object is reachable through
 // several values at once (stack temporaries, globals, closure upvalue runs,
@@ -172,12 +173,115 @@ fn global_define(name_id: i32, v: Value) {
 
 
 fn heap_reset() {
+    table_cache_clear();
     strs.release_all() { };
     intern_buckets.clear();
     intern_count = 0;
     str_bytes.recycle_all();
     str_bytes.trim();
     globals.clear();
+    classes.release_all() { };
+    instances.release_all() { };
+    bound_methods.release_all() { };
+    table_entries.release_all() { };
+}
+
+// --- object property and method tables ----------------------------------
+
+// Direct-mapped cache for property and method lookups. Tables only change
+// through table_set/table_add_all/table_free and GC sweep, which clear it.
+const TABLE_CACHE_SIZE = 1024;
+
+var table_cache_gen: i64[TABLE_CACHE_SIZE] = [0; TABLE_CACHE_SIZE];
+var table_cache_head: i32[TABLE_CACHE_SIZE] = [-1; TABLE_CACHE_SIZE];
+var table_cache_key: i32[TABLE_CACHE_SIZE] = [0; TABLE_CACHE_SIZE];
+var table_cache_entry: i32[TABLE_CACHE_SIZE] = [-1; TABLE_CACHE_SIZE];
+var table_cache_epoch: i64 = 1;
+
+inline fn table_cache_clear() {
+    table_cache_epoch += 1;
+}
+
+inline fn table_cache_slot(head: i32, key: i32) -> i32 {
+    return (((head as i64) * 1000003 + (key as i64) * 9176) & (TABLE_CACHE_SIZE - 1)) as i32;
+}
+
+inline fn table_find(head: i32, key: i32) -> i32 {
+    if head == -1 { return -1; }
+    if table_entries.items[head].key == key { return head; }
+    let second = table_entries.items[head].next;
+    if second == -1 { return -1; }
+    if table_entries.items[second].key == key { return second; }
+    let third = table_entries.items[second].next;
+    if third == -1 { return -1; }
+    if table_entries.items[third].key == key { return third; }
+    if table_entries.items[third].next == -1 { return -1; }
+    return table_find_cached(head, key);
+}
+
+fn table_find_cached(head: i32, key: i32) -> i32 {
+    let slot = ((((head as i64) << 7) ^ ((key as i64) * 2654435761)) & (TABLE_CACHE_SIZE - 1)) as i32;
+    if table_cache_gen[slot] == table_cache_epoch &&
+       table_cache_head[slot] == head && table_cache_key[slot] == key {
+        return table_cache_entry[slot];
+    }
+    var e = head;
+    while e != -1 {
+        if table_entries.items[e].key == key {
+            table_cache_gen[slot] = table_cache_epoch;
+            table_cache_head[slot] = head;
+            table_cache_key[slot] = key;
+            table_cache_entry[slot] = e;
+            return e;
+        }
+        e = table_entries.items[e].next;
+    }
+    table_cache_gen[slot] = table_cache_epoch;
+    table_cache_head[slot] = head;
+    table_cache_key[slot] = key;
+    table_cache_entry[slot] = -1;
+    return -1;
+}
+
+fn table_set(head: i32, key: i32, value: Value) -> i32 {
+    let found = table_find(head, key);
+    if found != -1 {
+        table_entries.items[found].value = value;
+        return head;
+    }
+    let e = table_entries.alloc_index(TableEntry {
+        key: key,
+        value: value,
+        next: head,
+    }) as i32;
+    table_cache_clear();
+    gc_debt += 32;
+    return e;
+}
+
+fn table_add_all(from_head: i32, to_head: i32) -> i32 {
+    var result = to_head;
+    var e = from_head;
+    while e != -1 {
+        let en = table_entries.items[e];
+        result = table_set(result, en.key, en.value);
+        e = en.next;
+    }
+    return result;
+}
+
+fn table_free(head: i32) {
+    if head == -1 { return; }
+    table_cache_clear();
+    var e = head;
+    while e != -1 {
+        let next = table_entries.items[e].next;
+        table_entries.items[e].key = -1;
+        table_entries.items[e].value = Value.Nil;
+        table_entries.items[e].next = -1;
+        table_entries.free(e);
+        e = next;
+    }
 }
 
 // --- mark-sweep collector ------------------------------------------------
@@ -189,6 +293,9 @@ var gc_threshold: i64 = GC_MIN_THRESHOLD;
 var gc_collections: i64 = 0;
 var gc_closure_work: i32[>..] = [];
 var gc_upvalue_work: i32[>..] = [];
+var gc_class_work: i32[>..] = [];
+var gc_instance_work: i32[>..] = [];
+var gc_bound_work: i32[>..] = [];
 
 fn gc_mark_string(id: i32) {
     if id < 0 || id >= strs.items.len { return; }
@@ -213,10 +320,47 @@ fn gc_mark_upvalue(id: i32) {
     gc_upvalue_work.push(id);
 }
 
+fn gc_mark_class(id: i32) {
+    if id < 0 || id >= classes.items.len { return; }
+    if !classes.items[id].alive { return; }
+    if classes.items[id].marked { return; }
+    classes.items[id].marked = true;
+    gc_class_work.push(id);
+}
+
+fn gc_mark_instance(id: i32) {
+    if id < 0 || id >= instances.items.len { return; }
+    if !instances.items[id].alive { return; }
+    if instances.items[id].marked { return; }
+    instances.items[id].marked = true;
+    gc_instance_work.push(id);
+}
+
+fn gc_mark_bound_method(id: i32) {
+    if id < 0 || id >= bound_methods.items.len { return; }
+    if !bound_methods.items[id].alive { return; }
+    if bound_methods.items[id].marked { return; }
+    bound_methods.items[id].marked = true;
+    gc_bound_work.push(id);
+}
+
+fn gc_mark_table(head: i32) {
+    var e = head;
+    while e != -1 {
+        let en = table_entries.items[e];
+        gc_mark_string(en.key);
+        gc_mark_value(en.value);
+        e = en.next;
+    }
+}
+
 fn gc_mark_value(v: Value) {
     match v {
         Str s => { gc_mark_string(s.id); },
         Closure c => { gc_mark_closure(c.id); },
+        Class c => { gc_mark_class(c.id); },
+        Instance i => { gc_mark_instance(i.id); },
+        BoundMethod b => { gc_mark_bound_method(b.id); },
         _ => {},
     }
 }
@@ -226,8 +370,13 @@ fn gc_mark_value(v: Value) {
 fn gc_drain_mark_work() {
     var ci: i64 = 0;
     var ui: i64 = 0;
-    while ci < gc_closure_work.len || ui < gc_upvalue_work.len {
+    var cli: i64 = 0;
+    var ii: i64 = 0;
+    var bi: i64 = 0;
+    loop {
+        var progress = false;
         while ci < gc_closure_work.len {
+            progress = true;
             let cid = gc_closure_work[ci] as i64;
             ci += 1;
             let c = closures.items[cid];
@@ -239,6 +388,7 @@ fn gc_drain_mark_work() {
             }
         }
         while ui < gc_upvalue_work.len {
+            progress = true;
             let uid = gc_upvalue_work[ui] as i64;
             ui += 1;
             let uv = upvalues.items[uid];
@@ -250,10 +400,36 @@ fn gc_drain_mark_work() {
                 gc_mark_value(uv.closed);
             }
         }
+        while cli < gc_class_work.len {
+            progress = true;
+            let cid = gc_class_work[cli] as i64;
+            cli += 1;
+            let c = classes.items[cid];
+            gc_mark_string(c.name);
+            gc_mark_table(c.methods);
+        }
+        while ii < gc_instance_work.len {
+            progress = true;
+            let iid = gc_instance_work[ii] as i64;
+            ii += 1;
+            let inst = instances.items[iid];
+            gc_mark_class(inst.klass);
+            gc_mark_table(inst.fields);
+        }
+        while bi < gc_bound_work.len {
+            progress = true;
+            let bid = gc_bound_work[bi] as i64;
+            bi += 1;
+            let b = bound_methods.items[bid];
+            gc_mark_value(b.receiver);
+            gc_mark_closure(b.method);
+        }
+        if !progress { break; }
     }
 }
 
 fn gc_sweep() -> i64 {
+    table_cache_clear();
     var live_bytes: i64 = 0;
 
     var si: i64 = 0;
@@ -320,12 +496,70 @@ fn gc_sweep() -> i64 {
         ui += 1;
     }
 
+    var kli: i64 = 0;
+    while kli < classes.items.len {
+        if classes.items[kli].alive {
+            if classes.items[kli].marked {
+                classes.items[kli].marked = false;
+                live_bytes += 64;
+            } else {
+                let methods = classes.items[kli].methods;
+                table_free(methods);
+                classes.free(kli);
+                classes.items[kli].alive = false;
+                classes.items[kli].marked = false;
+                classes.items[kli].name = -1;
+                classes.items[kli].methods = -1;
+            }
+        }
+        kli += 1;
+    }
+
+    var ini: i64 = 0;
+    while ini < instances.items.len {
+        if instances.items[ini].alive {
+            if instances.items[ini].marked {
+                instances.items[ini].marked = false;
+                live_bytes += 64;
+            } else {
+                let fields = instances.items[ini].fields;
+                table_free(fields);
+                instances.free(ini);
+                instances.items[ini].alive = false;
+                instances.items[ini].marked = false;
+                instances.items[ini].klass = -1;
+                instances.items[ini].fields = -1;
+            }
+        }
+        ini += 1;
+    }
+
+    var bmi: i64 = 0;
+    while bmi < bound_methods.items.len {
+        if bound_methods.items[bmi].alive {
+            if bound_methods.items[bmi].marked {
+                bound_methods.items[bmi].marked = false;
+                live_bytes += 64;
+            } else {
+                bound_methods.free(bmi);
+                bound_methods.items[bmi].alive = false;
+                bound_methods.items[bmi].marked = false;
+                bound_methods.items[bmi].receiver = Value.Nil;
+                bound_methods.items[bmi].method = -1;
+            }
+        }
+        bmi += 1;
+    }
+
     return live_bytes;
 }
 
 fn gc_collect() {
     gc_closure_work.clear();
     gc_upvalue_work.clear();
+    gc_class_work.clear();
+    gc_instance_work.clear();
+    gc_bound_work.clear();
 
     // Function name strings.
     var fi: i64 = 0;
@@ -355,6 +589,7 @@ fn gc_collect() {
 
     // The clock native's name indexes its global slot.
     gc_mark_string(clock_name_id);
+    gc_mark_string(init_name_id);
 
     // Active VM value stack.
     var si: i64 = 0;
@@ -388,6 +623,9 @@ fn gc_collect() {
     gc_collections += 1;
     gc_closure_work.clear();
     gc_upvalue_work.clear();
+    gc_class_work.clear();
+    gc_instance_work.clear();
+    gc_bound_work.clear();
 }
 
 fn gc_maybe_collect(needed: i64) {
@@ -403,6 +641,9 @@ fn gc_reset() {
     gc_collections = 0;
     gc_closure_work.clear();
     gc_upvalue_work.clear();
+    gc_class_work.clear();
+    gc_instance_work.clear();
+    gc_bound_work.clear();
 }
 
 // --- runtime GC-managed allocations --------------------------------------
@@ -453,4 +694,37 @@ fn concat_strings(a: i32, b: i32) -> i32 {
         return found;
     }
     return intern_string(off, total, h);
+}
+
+fn new_class(name_id: i32) -> i32 {
+    gc_maybe_collect(64);
+    let id = classes.alloc_index(ClassObj {
+        name: name_id,
+        methods: -1,
+        alive: true,
+        marked: false,
+    }) as i32;
+    return id;
+}
+
+fn new_instance(klass_id: i32) -> i32 {
+    gc_maybe_collect(64);
+    let id = instances.alloc_index(InstanceObj {
+        klass: klass_id,
+        fields: -1,
+        alive: true,
+        marked: false,
+    }) as i32;
+    return id;
+}
+
+fn new_bound_method(receiver: Value, method_cid: i32) -> i32 {
+    gc_maybe_collect(48);
+    let id = bound_methods.alloc_index(BoundMethod {
+        receiver: receiver,
+        method: method_cid,
+        alive: true,
+        marked: false,
+    }) as i32;
+    return id;
 }

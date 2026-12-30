@@ -9,10 +9,14 @@ import .gc;
 import .scanner;
 
 struct Local {
-    start: i64 = -1,
-    len: i64 = 0,
+    name_id: i32 = -1,
     depth: i32 = 0,
     captured: bool = false,
+}
+
+struct ClassCompiler {
+    enclosing: i32 = -1,
+    has_superclass: bool = false,
 }
 
 struct UpvalDesc {
@@ -38,6 +42,9 @@ var parser_had_error: bool = false;
 var compilers: Compiler[>..] = [];
 var compiler_depth: i32 = 0;
 var current_compiler: i32 = -1;
+var class_compilers: ClassCompiler[>..] = [];
+var class_depth: i32 = 0;
+var current_class: i32 = -1;
 
 fn current_function() -> i32 {
     return compilers[current_compiler].function;
@@ -114,7 +121,11 @@ fn emit_jump(instruction: u8) -> i32 {
 }
 
 fn emit_return() {
-    emit_byte(OP_NIL);
+    if compilers[current_compiler].ftype == TYPE_INITIALIZER {
+        emit_bytes(OP_GET_LOCAL, 0);
+    } else {
+        emit_byte(OP_NIL);
+    }
     emit_byte(OP_RETURN);
 }
 
@@ -166,8 +177,10 @@ fn begin_compiler(ftype: i32) -> i32 {
     if ftype != TYPE_SCRIPT {
         funs[fid].name = copy_string(token_text(parser_prev));
     }
-    compilers[idx].locals[0].start = -1;
-    compilers[idx].locals[0].len = 0;
+    compilers[idx].locals[0].name_id = -1;
+    if ftype != TYPE_FUNCTION {
+        compilers[idx].locals[0].name_id = copy_string("this");
+    }
     compilers[idx].locals[0].depth = 0;
     compilers[idx].locals[0].captured = false;
     compilers[idx].local_count = 1;
@@ -204,27 +217,23 @@ fn end_scope() {
 
 // --- names and scopes ----------------------------------------------------
 
-fn identifier_constant(name: Token) -> u8 {
-    let id = copy_string(token_text(name));
+fn token_id(name: Token) -> i32 {
+    return copy_string(token_text(name));
+}
+
+fn identifier_constant_id(id: i32) -> u8 {
     return make_constant(Value.Str { id: id });
 }
 
-fn local_name_eq(local: Local, name: Token) -> bool {
-    if local.start < 0 { return false; }
-    if local.len != name.len { return false; }
-    var i = 0;
-    while i < name.len {
-        if source_store[local.start + i] != source_store[name.start + i] { return false; }
-        i += 1;
-    }
-    return true;
+fn identifier_constant(name: Token) -> u8 {
+    return identifier_constant_id(token_id(name));
 }
 
-fn resolve_local(compiler_idx: i32, name: Token) -> i32 {
+fn resolve_local(compiler_idx: i32, name_id: i32) -> i32 {
     var i = compilers[compiler_idx].local_count - 1;
     while i >= 0 {
         let local = compilers[compiler_idx].locals[i];
-        if local_name_eq(local, name) {
+        if local.name_id == name_id {
             if local.depth == -1 {
                 error("Can't read local variable in its own initializer.");
             }
@@ -254,47 +263,50 @@ fn add_upvalue(compiler_idx: i32, index: u8, is_local: bool) -> i32 {
     return count;
 }
 
-recursive fn resolve_upvalue(compiler_idx: i32, name: Token) -> i32 {
+recursive fn resolve_upvalue(compiler_idx: i32, name_id: i32) -> i32 {
     let enc = compilers[compiler_idx].enclosing;
     if enc < 0 { return -1; }
-    let local = resolve_local(enc, name);
+    let local = resolve_local(enc, name_id);
     if local != -1 {
         compilers[enc].locals[local].captured = true;
         return add_upvalue(compiler_idx, local as u8, true);
     }
-    let up = resolve_upvalue(enc, name);
+    let up = resolve_upvalue(enc, name_id);
     if up != -1 {
         return add_upvalue(compiler_idx, up as u8, false);
     }
     return -1;
 }
 
-fn add_local(name: Token) {
+fn add_local_id(name_id: i32) {
     let lc = compilers[current_compiler].local_count;
     if lc == 256 {
         error("Too many local variables in function.");
         return;
     }
-    compilers[current_compiler].locals[lc].start = name.start;
-    compilers[current_compiler].locals[lc].len = name.len;
+    compilers[current_compiler].locals[lc].name_id = name_id;
     compilers[current_compiler].locals[lc].depth = -1;
     compilers[current_compiler].locals[lc].captured = false;
     compilers[current_compiler].local_count = lc + 1;
 }
 
+fn add_local(name: Token) {
+    add_local_id(token_id(name));
+}
+
 fn declare_variable() {
     if compilers[current_compiler].scope_depth == 0 { return; }
-    let name = parser_prev;
+    let name_id = token_id(parser_prev);
     var i = compilers[current_compiler].local_count - 1;
     while i >= 0 {
         let local = compilers[current_compiler].locals[i];
         if local.depth != -1 && local.depth < compilers[current_compiler].scope_depth { break; }
-        if local_name_eq(local, name) {
+        if local.name_id == name_id {
             error("Already a variable with this name in this scope.");
         }
         i -= 1;
     }
-    add_local(name);
+    add_local_id(name_id);
 }
 
 fn parse_variable(message: const u8[:]) -> u8 {
@@ -322,6 +334,7 @@ fn define_variable(global: u8) {
 
 fn precedence_of(kind: i32) -> i32 {
     if kind == TK_LEFT_PAREN { return PREC_CALL; }
+    if kind == TK_DOT { return PREC_CALL; }
     if kind == TK_MINUS { return PREC_TERM; }
     if kind == TK_PLUS { return PREC_TERM; }
     if kind == TK_SLASH { return PREC_FACTOR; }
@@ -423,21 +436,21 @@ fn string_literal(can_assign: bool) {
     emit_constant(Value.Str { id: id });
 }
 
-recursive fn named_variable(name: Token, can_assign: bool) {
+recursive fn named_variable(name_id: i32, can_assign: bool) {
     var arg: i32 = 0;
     var get_op: u8 = OP_GET_GLOBAL;
     var set_op: u8 = OP_SET_GLOBAL;
-    arg = resolve_local(current_compiler, name);
+    arg = resolve_local(current_compiler, name_id);
     if arg != -1 {
         get_op = OP_GET_LOCAL;
         set_op = OP_SET_LOCAL;
     } else {
-        arg = resolve_upvalue(current_compiler, name);
+        arg = resolve_upvalue(current_compiler, name_id);
         if arg != -1 {
             get_op = OP_GET_UPVALUE;
             set_op = OP_SET_UPVALUE;
         } else {
-            arg = identifier_constant(name);
+            arg = identifier_constant_id(name_id);
             get_op = OP_GET_GLOBAL;
             set_op = OP_SET_GLOBAL;
         }
@@ -451,7 +464,51 @@ recursive fn named_variable(name: Token, can_assign: bool) {
 }
 
 recursive fn variable(can_assign: bool) {
-    named_variable(parser_prev, can_assign);
+    named_variable(token_id(parser_prev), can_assign);
+}
+
+recursive fn dot(can_assign: bool) {
+    consume(TK_IDENTIFIER, "Expect property name after '.'.");
+    let name = identifier_constant(parser_prev);
+    if can_assign && match_tok(TK_EQUAL) {
+        expression();
+        emit_bytes(OP_SET_PROPERTY, name);
+    } else if match_tok(TK_LEFT_PAREN) {
+        let arg_count = argument_list();
+        emit_bytes(OP_INVOKE, name);
+        emit_byte(arg_count);
+    } else {
+        emit_bytes(OP_GET_PROPERTY, name);
+    }
+}
+
+recursive fn this_(can_assign: bool) {
+    if current_class < 0 {
+        error("Can't use 'this' outside of a class.");
+        return;
+    }
+    named_variable(copy_string("this"), false);
+}
+
+recursive fn super_(can_assign: bool) {
+    if current_class < 0 {
+        error("Can't use 'super' outside of a class.");
+    } else if !class_compilers[current_class].has_superclass {
+        error("Can't use 'super' in a class with no superclass.");
+    }
+    consume(TK_DOT, "Expect '.' after 'super'.");
+    consume(TK_IDENTIFIER, "Expect superclass method name.");
+    let name = identifier_constant(parser_prev);
+    named_variable(copy_string("this"), false);
+    if match_tok(TK_LEFT_PAREN) {
+        let arg_count = argument_list();
+        named_variable(copy_string("super"), false);
+        emit_bytes(OP_SUPER_INVOKE, name);
+        emit_byte(arg_count);
+    } else {
+        named_variable(copy_string("super"), false);
+        emit_bytes(OP_GET_SUPER, name);
+    }
 }
 
 recursive fn grouping(can_assign: bool) {
@@ -478,6 +535,10 @@ recursive fn parse_precedence(precedence: i32) {
         unary(precedence <= PREC_ASSIGNMENT);
     } else if kind == TK_IDENTIFIER {
         variable(precedence <= PREC_ASSIGNMENT);
+    } else if kind == TK_THIS {
+        this_(precedence <= PREC_ASSIGNMENT);
+    } else if kind == TK_SUPER {
+        super_(precedence <= PREC_ASSIGNMENT);
     } else if kind == TK_STRING {
         string_literal(precedence <= PREC_ASSIGNMENT);
     } else if kind == TK_NUMBER {
@@ -495,6 +556,8 @@ recursive fn parse_precedence(precedence: i32) {
         let op = parser_prev.kind;
         if op == TK_LEFT_PAREN {
             call_rule(can_assign);
+        } else if op == TK_DOT {
+            dot(can_assign);
         } else if op == TK_AND {
             and_(can_assign);
         } else if op == TK_OR {
@@ -557,6 +620,82 @@ recursive fn function(ftype: i32) {
         emit_byte(compilers[idx].upvalues[i].index);
         i += 1;
     }
+}
+
+fn push_class_compiler() -> i32 {
+    let idx = class_depth;
+    if idx >= class_compilers.len {
+        class_compilers.push(ClassCompiler { .. });
+    }
+    class_compilers[idx].enclosing = current_class;
+    class_compilers[idx].has_superclass = false;
+    class_depth += 1;
+    current_class = idx;
+    return idx;
+}
+
+fn pop_class_compiler() {
+    let idx = current_class;
+    current_class = class_compilers[idx].enclosing;
+    class_depth -= 1;
+}
+
+recursive fn method() {
+    consume(TK_IDENTIFIER, "Expect method name.");
+    let constant = identifier_constant(parser_prev);
+    let tok = parser_prev;
+    var ftype = TYPE_METHOD;
+    if tok.len == 4 && token_text(tok) == "init" {
+        ftype = TYPE_INITIALIZER;
+    }
+    function(ftype);
+    emit_bytes(OP_METHOD, constant);
+}
+
+recursive fn class_declaration() {
+    consume(TK_IDENTIFIER, "Expect class name.");
+    let class_tok = parser_prev;
+    let class_name_id = token_id(class_tok);
+    let name_constant = identifier_constant(class_tok);
+    declare_variable();
+
+    emit_bytes(OP_CLASS, name_constant);
+    define_variable(name_constant);
+
+    push_class_compiler();
+
+    if match_tok(TK_LESS) {
+        consume(TK_IDENTIFIER, "Expect superclass name.");
+        let super_name_id = token_id(parser_prev);
+        variable(false);
+
+        if super_name_id == class_name_id {
+            error("A class can't inherit from itself.");
+        }
+
+        begin_scope();
+        add_local_id(copy_string("super"));
+        define_variable(0);
+
+        named_variable(class_name_id, false);
+        emit_byte(OP_INHERIT);
+        class_compilers[current_class].has_superclass = true;
+    }
+
+    named_variable(class_name_id, false);
+    consume(TK_LEFT_BRACE, "Expect '{' before class body.");
+
+    while !check_kind(TK_RIGHT_BRACE) && !check_kind(TK_EOF) {
+        method();
+    }
+
+    consume(TK_RIGHT_BRACE, "Expect '}' after class body.");
+    emit_byte(OP_POP);
+
+    if class_compilers[current_class].has_superclass {
+        end_scope();
+    }
+    pop_class_compiler();
 }
 
 recursive fn fun_declaration() {
@@ -654,6 +793,9 @@ fn return_statement() {
     if match_tok(TK_SEMICOLON) {
         emit_return();
     } else {
+        if compilers[current_compiler].ftype == TYPE_INITIALIZER {
+            error("Can't return a value from an initializer.");
+        }
         expression();
         consume(TK_SEMICOLON, "Expect ';' after return value.");
         emit_byte(OP_RETURN);
@@ -689,7 +831,9 @@ fn synchronize() {
 }
 
 recursive fn declaration() {
-    if match_tok(TK_FUN) {
+    if match_tok(TK_CLASS) {
+        class_declaration();
+    } else if match_tok(TK_FUN) {
         fun_declaration();
     } else if match_tok(TK_VAR) {
         var_declaration();
@@ -723,6 +867,9 @@ fn compile_source(base: i64, length: i64) -> i32 {
     init_scanner(base, length);
     compiler_depth = 0;
     current_compiler = -1;
+    class_depth = 0;
+    current_class = -1;
+    class_compilers.clear();
     parser_prev = Token { .. };
     parser_cur = Token { .. };
     parser_had_error = false;
@@ -737,6 +884,9 @@ fn compile_source(base: i64, length: i64) -> i32 {
     compilers.clear();
     compiler_depth = 0;
     current_compiler = -1;
+    class_depth = 0;
+    current_class = -1;
+    class_compilers.clear();
     if parser_had_error {
         clear_compile_chunks();
         return -1;

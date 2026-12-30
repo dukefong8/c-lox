@@ -10,6 +10,7 @@ Harness: extend `/tmp/opencode/cgen_runtests.py` to the bytecode path.
 - [x] Slice 4 — OP_JUMP/JUMP_IF_FALSE/LOOP (+ emitJump/patchJump/emitLoop, jumpInstruction); if/else, while, for, and/or. Red→green: 25/32 targets (7 remaining need fun/return/closure: for+while closure_in_body/return_closure/return_inside, for/syntax); suite 118→130, 0 in-scope failures.
 - [x] Slice 5 — frames (CallFrame/FRAMES_MAX), ObjFunction/ObjNative (+ printObject/freeObject), OP_CALL, OP_RETURN rework, clock()/defineNative; compile() returns ObjFunction*; call/callValue, funDeclaration/returnStatement/call/argumentList, valuesEqual→pointer equality. Red→green: function/*, call/* (minus call/object: needs class), return/* (minus in_method); suite 130→~165, 0 in-scope failures.
 - [x] Slice 6 — upvalues (OP_GET/SET_UPVALUE, OP_CLOSURE, OP_CLOSE_UPVALUE, captureUpvalue/closeUpvalues, resolveUpvalue/addUpvalue, markCompilerRoots); mark-sweep GC (markObject/markValue/markTable/tableRemoveWhite/collectGarbage, concatenate/addConstant GC-safety). Red→green: closure/* (minus close_over_method_parameter), limit/*, for/syntax, while/*, operator/not, regression/40, variable/early_bound; suite →172, 0 in-scope failures (all 74 remaining first-errors need class/method/field/inheritance: slices 7–8).
-- [ ] Slice 7 — ObjClass/Instance/BoundMethod; OP_CLASS/METHOD/INVOKE/GET/SET_PROPERTY; initString. Red: class/*, method/*, field/*, constructor/*, this/*
-- [ ] Slice 8 — OP_INHERIT/GET_SUPER/SUPER_INVOKE. Red: inheritance/*, super/*
-- [ ] Slice 9 — CLI contract (usage exit 64, missing-file 74); FULL suite green.
+- [x] Slice 7 — ObjClass/Instance/BoundMethod; OP_CLASS/METHOD/INVOKE/GET/SET_PROPERTY; initString. Red: class/*, method/*, field/*, constructor/*, this/*
+- [x] Slice 8 — OP_INHERIT/GET_SUPER/SUPER_INVOKE. Red: inheritance/*, super/*
+- [x] Slice 9 — CLI contract (usage exit 64, missing-file 74); FULL suite green (246 passed, 0 failed, 8 skipped for both main and goose/lox).
+- [x] Cgen parity — AST→C backend enforces the bytecode limits with VM-identical diagnostics and tracebacks; suite green (246 passed, 0 failed, no extra skips).

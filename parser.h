@@ -33,14 +33,14 @@ typedef Slice(Token) TokenList;
 // Complete Lox grammar, appendix-i:
 // https://github.com/munificent/craftinginterpreters/blob/master/book/appendix-i.md
 datatype(Expr,
-  (Literal, Value),
+  (Literal, Token, Value),
   (Assign, Token, Expr*),
   (Binary, Expr*, Token, Expr*),
   (Call, Expr*, Token, ExprList*),
   (Get, Expr*, Token),
   (Grouping, Expr*),
   (Logical, Expr*, Token, Expr*),
-  (Set, Expr*, Token, Expr*),
+  (Set, Expr*, Token, Expr*, int),
   (Super, Token, Token),
   (This, Token),
   (Unary, Token, Expr*),
@@ -56,7 +56,7 @@ datatype(Stmt,
   (Print, Expr*),
   (Return, Token, Expr*),
   (Var, Token, Expr*),
-  (While, Expr*, Stmt*)
+  (While, Expr*, Stmt*, Token, Token, bool, bool)
 );
 // clang-format on
 

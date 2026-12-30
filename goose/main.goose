@@ -48,6 +48,7 @@ fn main() {
             emit_c_files(argc);
         } else {
             write_stderr("Usage: clox [path] [--emit-c path...]\n");
+            exit(64);
         }
     } else if argc == 2 {
         var path: u8[>..] = [];
@@ -55,6 +56,7 @@ fn main() {
         run_file(path);
     } else {
         write_stderr("Usage: clox [path] [--emit-c path...]\n");
+        exit(64);
     }
 }
 

@@ -1,0 +1,15 @@
+#:schema https://docs.clice.io/clice-config.schema.json
+
+# clice doesn't read compile_flags.txt; give it the same include paths and
+# warning flags as the Makefile so files compile without a database entry.
+[[rules]]
+patterns = ["**/*.c", "**/*.h"]
+default_command = [
+  "cc",
+  "-I.",
+  "-I../ModernC/include",
+  "-Wall",
+  "-Wextra",
+  "-Wno-unused-parameter",
+  "-Wno-unused-function",
+]

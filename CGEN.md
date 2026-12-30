@@ -1,44 +1,69 @@
-# cgen: AST→C backend (full Lox except OOP)
+# cgen: AST→C backend (full Lox including OOP)
 
-Decision: compile everything except classes (`Class`/`Get`/`Set`/`This`/
-`Super` and methods) to standalone C via four single-task passes over
-arena-allocated IR, reusing the `Value`/`Obj` runtime. OOP constructs fail
-fast with `unsupported '…'` plus line.
+Decision: compile all of Lox (`Class`/`Get`/`Set`/`This`/`Super`, methods,
+initializers, and inheritance included) to standalone C via four
+single-task passes over arena-allocated IR, reusing the `Value`/`Obj`
+runtime. `cgen.c` remains an independent AST→C backend: OOP lives in its
+own IR nodes and runtime helpers, not routed through the bytecode VM.
+Scope: both AST→C implementations have full parity, including OOP:
+`cgen.c` (`./main --emit-c`) and `goose/cgen.goose` (`goose/lox --emit-c`)
+pass the same 246-test Cgen suite, limits, and traceback expectations. The
+Goose bytecode VM (`goose/lox`) also has full OOP and passes the language
+suite.
 
 ## Pass contracts (validated by prototype, then implemented)
 
-- `check-core`: `L_src` → `L_core` or error. Rejects `Class`/`Get`/`Set`/
-  `Super`/`This`. (`for` never arrives: the parser already desugars it to
-  `Block`/`While`.) `Return` is allowed only inside `fun` ("Can't return
-  from top-level code.").
+- `check-core`: `L_src` → `L_core` or error. Rejects top-level `return`;
+  checks `this`/`super` class context and forbids returning a value from an
+  initializer (while nested functions inside an initializer may return
+  normally). (`for` never arrives: the parser already desugars it to
+  `Block`/`While`.)
 - `resolve-scopes`: `L_core` → `L_res`. Every binding becomes
   `_lox_<name>_<uid>`. Top-level variable and function names are predeclared
   into one shared script-global slot per name, so forward references,
   initializer redefinitions, and function redefinitions all use the same
   runtime-checked global. Same-scope duplicates in local scopes and
   self-initializers are compile errors, mirroring the VM; capture analysis
-  marks every non-global uid used outside its declaring function.
+  marks every non-global uid used outside its declaring function. Each
+  method gets a fresh synthetic `this` binding declared in the method's
+  function frame; a subclass also gets a synthetic `super` binding declared
+  in the class's enclosing frame and captured by methods/closures that use
+  `super`. Nested classes shadow the enclosing `this`/`super`.
 - `lower-logical`: `L_res` → `L_flat`. Expression lowering returns
   `[preStmts, expr]`; RHS pre-statements land *inside* the branch; `and` enters
   on a bare temp, `or` on `!temp`; branches normalize to `Block`s. Call
   args lower left-to-right (callee first), spilling effectful values and
   pure values needed before later effects or pre-statements; binary
-  operands are spilled the same way. Function bodies and `return` values
-  recurse.
+  operands are spilled the same way. `Get`/`Set`/invoke/`super` nodes lower
+  with the same left-to-right spilling, and `Set` evaluates its object
+  before its value. Function bodies, method bodies, and class superclass
+  expressions recurse.
 - `emit-c`: `L_flat` → C text streamed to the output file (no retained
-  output buffer). Every Lox function becomes a file-scope C function plus
-  an `ObjCFun` value (new `OBJ_CFUN` runtime type for identity,
+  output buffer). Every Lox function/method becomes a file-scope C function
+  `(ObjCFun* self, Value receiver, Value* args, int argCount, int callLine)`
+  plus an `ObjCFun` value (new `OBJ_CFUN` runtime type for identity,
   `<fn name>` printing and pointer equality). Captured variables live in
   `LoxCell` heap cells shared by pointer (one cell per declaration
   execution, so loop-body closures stay per-iteration); upvalue chains form
-  through ancestor envs. Script globals carry `defined` flags checked on
+  through ancestor envs. Methods are CFuns registered in the class method
+  table with their upvalues wired from cells; `this` initializes from the
+  receiver (heap-boxed when captured), and initializers implicitly return
+  the receiver. A subclass's `super` value is captured in a cell at class
+  definition time, so later superclass variable reassignment cannot change
+  `super`; fields and methods follow VM lookup/precedence through runtime
+  helpers (`lox_class`, `lox_inherit`, `lox_method`, `lox_get_property`,
+  `lox_set_property`, `lox_invoke`, `lox_super_get`, `lox_super_invoke`).
+  Bound methods are `ObjCFun` copies carrying the receiver and copied
+  upvalue pointers. Script globals carry `defined` flags checked on
   read/assign, matching the VM's `OP_GET`/`OP_SET_GLOBAL` failures even for
   forward references. Calls go through `lox_call` (arity errors and
-  can-only-call with VM-identical messages); `clock` is a predefined global
-  holding the shared native object. Temp-numbering pre-pass; truthiness
-  wrapping only in `If`/`While` (`if (!lox_is_falsey(…))`); runtime failures
-  carry token lines and exit 70 with VM-identical messages (single-frame
-  traceback: `[line N] in script`).
+  can-only-call with VM-identical messages) with a 64-frame call stack
+  (script frame plus 63 calls) that reports `Stack overflow.` and prints the
+  same `[line N] in foo()` / `in script` crash trace frames as the VM; `clock`
+  is a predefined global holding the shared native object. Temp-numbering
+  pre-pass; truthiness wrapping only in `If`/`While` (`if (!lox_is_falsey(…))`);
+  runtime failures carry token lines and exit 70 with VM-identical messages
+  and tracebacks.
 
 ## Settled questions
 
@@ -75,19 +100,24 @@ fast with `unsupported '…'` plus line.
 
 ## Verification bar
 
-`python3 /tmp/opencode/cgen_runtests.py`: 240 files → 166 PASS, 74
-out-of-scope (OOP only: classes/properties/setters, all rejected as
-designed), zero crashes/miscompiles/`cc` failures, zero known divergences
-(the old resolver gaps — same-scope redeclare and self-initializer — now
-mirror the VM as compile errors). Undefined names lower to a `lox_undefined`
-runtime abort (message + exit 70), matching the VM's `OP_GET`/`OP_SET_GLOBAL`
-failure even when unreachable.
+`python3 run_cgen_suite.py --jobs 8` (C emitter, default `./main`) and
+`python3 run_cgen_suite.py --jobs 8 --emitter goose/lox`: emit C for the
+Crafting Interpreters suite, compile every generated file with
+`cc -std=c11 -Wall -Wextra -Werror`, link the shared runtime objects, and
+run it against the suite expectations: 246 passed, 0 failed for both
+emitters. The Cgen
+backend enforces the same bytecode limits with the VM's exact diagnostics and
+tokens: 256 constants per chunk (`test/limit/{no_reuse_constants,
+too_many_constants}.lox`), 256 local slots including slot 0
+(`too_many_locals.lox`), 256 upvalues (`too_many_upvalues.lox`), and the
+16-bit loop-body offset (`loop_too_large.lox`). `test/limit/stack_overflow.lox`
+matches the VM's 64-frame limit and traceback. Undefined names lower to a
+`lox_undefined` runtime abort (message + exit 70), matching the VM's
+`OP_GET`/`OP_SET_GLOBAL` failure even when unreachable.
 
-Standing VM-parity gate `python3 /tmp/opencode/parity_runtests.py`
-(VM binary vs cgen binary, same programs): 113 PARITY, 126 both-reject
-(exit 65 on both sides, OOP and syntax cases), 1 DIAG-DIFF
-(`function/local_mutual_recursion`: identical message and exit 70, VM prints
-the deeper call-stack traceback), zero behavior diffs either direction.
+`CC=ftlc make -B test` builds the C VM binary and Goose binary and runs
+`run_lox_suite.py` over the full suite: both `main` and `goose/lox` report
+246 passed, 0 failed, 8 skipped.
 
 ## Arena list pattern
 
@@ -128,6 +158,8 @@ until the arena is released).
 ## Pointers
 
 - Implementation: `cgen.h`, `cgen.c`, `loxrt.h`, `loxrt.c`, `main.c --emit-c`.
+- Verification runners: `run_lox_suite.py` (VM/Goose) and
+  `run_cgen_suite.py` (emitted C compile + run).
 - Throwaway prototypes (primary sources, capture to a branch per skill rule):
   C spike in `/tmp/opencode/cspike/` (`run.sh` reproduces), pass-pipeline demo
   `cgen-pipeline.proto.html` (double-click; module checks via
